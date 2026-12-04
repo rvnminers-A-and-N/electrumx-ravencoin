@@ -58,3 +58,27 @@ def test_asset_notified_only_when_status_changes():
     s.send_notification.assert_awaited_once_with('blockchain.asset.subscribe', ('ACME', 'bb'))
     notify()
     assert s.send_notification.await_count == 1
+
+
+def test_pruned_coins_in_history_from_1_14():
+    from electrumx.lib import assets_v2 as av2
+    from electrumx.lib.hash import hash_to_hex_str
+    coin = bytes(range(32))
+    hist = [(b'\x11' * 32, 5), (b'\x22' * 32, 9)]
+    for proto in ((1, 13), (1, 14)):
+        s = session(proto, 'RVN')
+        s.session_mgr = MagicMock(limited_history=AsyncMock(return_value=(hist, 0)))
+        s.mempool = MagicMock(transaction_summaries=AsyncMock(return_value=[]))
+        s.db = MagicMock(lookup_pruned_history=AsyncMock(return_value=[(9, coin, 1, 700, b'\1\0\0\0')]),
+                         get_asset_for_id=MagicMock(return_value=b'ACME^BOARD'))
+        h = run(s.confirmed_and_unconfirmed_history(b'\0' * 11))
+        st = run(s.address_status(b'\0' * 11))
+        if proto == (1, 13):
+            assert [e['tx_hash'] for e in h] == [hash_to_hex_str(x) for x, _ in hist]
+            old_status = st
+        else:
+            assert len(h) == 3 and h[2]['height'] == 9
+            assert h[2]['tx_hash'] == hash_to_hex_str(av2.vote_prune_txid(coin, 1, 9))
+            assert h[2]['vote_prune'] == {'tx_hash': hash_to_hex_str(coin), 'tx_pos': 1,
+                                          'asset': 'ACME^BOARD', 'value': 700}
+            assert st != old_status

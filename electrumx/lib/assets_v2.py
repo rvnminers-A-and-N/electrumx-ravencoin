@@ -944,3 +944,43 @@ def vault_view(st: dict, height: int) -> dict:
         'mint_height': s['mint_height'], 'last_operation': s['last_op'],
         'last_operation_height': s['last_op_height'],
     }
+
+
+# ------------------------------------------------------------------------------------------------
+# Round 3: pruned vote coins in the holder's history, and the pre-assets_v2 holder of a
+# token-controlled-shaped asset coin.
+
+VOTE_PRUNE_TAG = b'electrumx vote token pruning'
+
+
+def is_assetauth_shape(base: bytes) -> bool:
+    '''The 25-byte base OP_DUP OP_HASH160 <20> OP_EQUAL OP_NIP (a token-controlled address
+    from assets_v2 on, a plain hash lock before).'''
+    return len(base) == 25 and base[:3] == b'\x76\xa9\x14' and base[23:25] == b'\x87\x77'
+
+
+def vote_prune_txid(tx_hash: bytes, tx_pos: int, height: int) -> bytes:
+    '''The pseudo transaction hash of a coin VT-7 pruned at height (internal byte order).
+
+    A pruning has no transaction. The node's address index writes a spend with the coin's
+    own outpoint at the pruning block; Electrum clients refuse a history with a txid twice,
+    so the server names the entry sha256d(tag || txid || index LE || height LE) instead. No
+    transaction has that hash; protocol 1.14 history entries carrying it say so in their
+    'vote_prune' field.'''
+    return hashlib.sha256(hashlib.sha256(
+        VOTE_PRUNE_TAG + tx_hash + tx_pos.to_bytes(4, 'little') + height.to_bytes(4, 'little')
+    ).digest()).digest()
+
+
+def merge_pruned_history(history, pruned):
+    '''history: [(tx_hash, height)] in chain order; pruned: [(height, ...)] sorted by height.
+    Each pruning goes after the transactions of its block (the node's transaction position
+    for it is the block's transaction count). Returns [(kind, item)], kind 'tx' or 'prune'.'''
+    out, j = [], 0
+    for item in history:
+        while j < len(pruned) and pruned[j][0] < item[1]:
+            out.append(('prune', pruned[j]))
+            j += 1
+        out.append(('tx', item))
+    out.extend(('prune', p) for p in pruned[j:])
+    return out

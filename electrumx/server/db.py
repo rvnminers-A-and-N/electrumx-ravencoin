@@ -85,6 +85,12 @@ V2_UNDO_MARK = 0xfe
 #   asset id + STATE_VAULT          the vault's escrow state (assets_v2.encode_vault_state)
 #   STATE_VOTE_LIST                 names of the votes not yet pruned
 #   STATE_PRUNED_AT + height (big-endian)   outpoints the block's pruning removed (for backup)
+#   STATE_PRUNED_HIST + hashX + height (big-endian) + txid + index (LE)   a coin VT-7 pruned
+#                                   from that holder: value (8, LE) || asset id (4); the
+#                                   pseudo history entry of protocol 1.14 (assets_v2.vote_prune_txid)
+#   STATE_HOLDER_ALIAS + txid + index (LE)   an asset coin of a token-controlled shape made
+#                                   before assets_v2: the hashX of the key hash the node credits
+#                                   it to as a vote token holder (VoteTokenHolder)
 # Their undo entries share the metadata undo stream: asset id (4) || STATE_UNDO_MARK ||
 # u8 key length || rest of the key || u32 length || prior value (empty: the key was absent).
 STATE_UNDO_MARK = 0xfd
@@ -94,6 +100,8 @@ STATE_VOTE = b'\x05'
 STATE_VAULT = b'\x06'
 STATE_VOTE_LIST = NULL_U32 + b'\x07'
 STATE_PRUNED_AT = NULL_U32 + b'\x08'
+STATE_PRUNED_HIST = NULL_U32 + b'\x09'
+STATE_HOLDER_ALIAS = NULL_U32 + b'\x0a'
 
 # Ensure we are not mashing prefixs
 _utxo_db_prefixes = [
@@ -1661,6 +1669,22 @@ class DB:
 
     async def lookup_asset_status_v2(self, asset_name: bytes) -> bytes:
         return await run_in_thread(self.read_asset_status_v2, asset_name)
+
+    def read_pruned_history(self, hashX: bytes):
+        '''[(height, tx_hash, tx_pos, value, asset_id)] of the coins VT-7 pruned from hashX, in
+        height order, and in outpoint order within a height.'''
+        prefix = PREFIX_METADATA + STATE_PRUNED_HIST + hashX
+        out = []
+        for key, value in self.asset_db.iterator(prefix=prefix):
+            rest = key[len(prefix):]
+            height = int.from_bytes(rest[:4], 'big')
+            out.append((height, rest[4:36], int.from_bytes(rest[36:40], 'little'),
+                        int.from_bytes(value[:8], 'little'), value[8:12]))
+        out.sort(key=lambda e: (e[0], e[1], e[2]))
+        return out
+
+    async def lookup_pruned_history(self, hashX: bytes):
+        return await run_in_thread(self.read_pruned_history, hashX)
 
     async def lookup_asset_state(self, asset_name: bytes, suffix: bytes):
         return await run_in_thread(self.read_asset_state, asset_name, suffix)

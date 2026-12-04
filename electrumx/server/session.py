@@ -1032,8 +1032,10 @@ class ElectrumX(SessionBase):
     # 1.13: assets_v2 (token-controlled addresses, P2SH holders, metadata v2 with permanent
     # hashes, burn and remint, mineable assets, vote tokens, vault assets, tolls). Older
     # clients get the replies of 1.11 unchanged.
-    PROTOCOL_MAX = (1, 13)
+    PROTOCOL_MAX = (1, 14)
     PROTOCOL_ASSETS_V2 = (1, 13)
+    # 1.14: the coins VT-7 prunes appear in their holder's history (pseudo entries)
+    PROTOCOL_VOTE_PRUNE_HISTORY = (1, 14)
     PROTOCOL_BAD = ((1, 9),)
 
     def __init__(self, *args, **kwargs):
@@ -1335,6 +1337,7 @@ class ElectrumX(SessionBase):
         # For mempool, height is -1 if it has unconfirmed inputs, otherwise 0
         db_history, cost = await self.session_mgr.limited_history(hashX)
         mempool = await self.mempool.transaction_summaries(hashX)
+        db_history = [(e['tx_hash_b'], e['height']) for e in await self.history_with_pruning(hashX, db_history)]
 
         status = ''.join(f'{hash_to_hex_str(tx_hash)}:'
                          f'{height:d}:'
@@ -1534,9 +1537,35 @@ class ElectrumX(SessionBase):
         # Note history is ordered but unconfirmed is unordered in e-s
         history, cost = await self.session_mgr.limited_history(hashX)
         self.bump_cost(cost)
-        conf = [{'tx_hash': hash_to_hex_str(tx_hash), 'height': height}
-                for tx_hash, height in history]
+        conf = []
+        for e in await self.history_with_pruning(hashX, history):
+            tx_hash_b = e.pop('tx_hash_b')
+            conf.append({'tx_hash': hash_to_hex_str(tx_hash_b), **e})
         return conf + await self.unconfirmed_history(hashX)
+
+    async def history_with_pruning(self, hashX, history):
+        '''Confirmed history as dicts with 'tx_hash_b' (bytes) and 'height'. From protocol 1.14
+        the vote coins VT-7 pruned from hashX follow the transactions of their pruning block,
+        as the node's address index records them; such an entry has a pseudo tx_hash
+        (assets_v2.vote_prune_txid) and a 'vote_prune' field naming the coin.'''
+        if self.protocol_tuple < self.PROTOCOL_VOTE_PRUNE_HISTORY:
+            return [{'tx_hash_b': tx_hash, 'height': height} for tx_hash, height in history]
+        from electrumx.lib import assets_v2 as av2
+        pruned = await self.db.lookup_pruned_history(hashX)
+        if not pruned:
+            return [{'tx_hash_b': tx_hash, 'height': height} for tx_hash, height in history]
+        self.bump_cost(0.1 + len(pruned) / 50)
+        out = []
+        for kind, item in av2.merge_pruned_history(list(history), pruned):
+            if kind == 'tx':
+                out.append({'tx_hash_b': item[0], 'height': item[1]})
+                continue
+            height, coin_hash, tx_pos, value, asset_id = item
+            name = self.db.get_asset_for_id(asset_id)
+            out.append({'tx_hash_b': av2.vote_prune_txid(coin_hash, tx_pos, height), 'height': height,
+                        'vote_prune': {'tx_hash': hash_to_hex_str(coin_hash), 'tx_pos': tx_pos,
+                                       'asset': name.decode() if name else None, 'value': value}})
+        return out
 
     async def scripthash_get_history(self, scripthash):
         '''Return the confirmed and unconfirmed history of a scripthash.'''

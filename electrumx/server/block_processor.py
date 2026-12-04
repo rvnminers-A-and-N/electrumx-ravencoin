@@ -47,7 +47,8 @@ from electrumx.server.db import (
 )
 from electrumx.server.db import V2_SUFFIX, V2_UNDO_MARK
 from electrumx.server.db import (STATE_UNDO_MARK, STATE_VOTE_COIN, STATE_VOTE_RIGHT, STATE_VOTE,
-                                 STATE_VAULT, STATE_VOTE_LIST, STATE_PRUNED_AT)
+                                 STATE_VAULT, STATE_VOTE_LIST, STATE_PRUNED_AT, STATE_PRUNED_HIST,
+                                 STATE_HOLDER_ALIAS)
 from electrumx.server.env import Env
 from electrumx.server.daemon import Daemon
 
@@ -1022,6 +1023,7 @@ class BlockProcessor:
                 return
             hashX = cache_value[:HASHX_LEN]
             c_height = None
+            alias_checked = False
             for vname, item in vote_cache.items():
                 st = item[1]
                 if st['pruned'] or not av2.vote_in_credit_window(st, height) \
@@ -1031,6 +1033,15 @@ class BlockProcessor:
                     c_height = coin_height(cache_value[HASHX_LEN:HASHX_LEN + 5])
                 if c_height > st['snapshot']:
                     continue
+                if not alias_checked:
+                    # VoteTokenHolder: a token-controlled-shaped asset coin from before
+                    # assets_v2 belongs to the key hash with the same 20 bytes.
+                    alias_checked = True
+                    alias_key = STATE_HOLDER_ALIAS + prev_hash + to_le_uint32(prev_idx)
+                    alias = self.get_state_key(alias_key)
+                    if alias is not None:
+                        hashX = alias
+                        put_state(alias_key, None)
                 key = item[0] + STATE_VOTE_RIGHT + hashX
                 if self.get_state_key(key) is None:
                     put_state(key, b'\x01')
@@ -1068,6 +1079,10 @@ class BlockProcessor:
                     utxo_count_delta -= 1
                     removed.append(tx_hash_ + to_le_uint32(idx_))
                     put_state(key, None)
+                    # The holder's history gains the pruning, as the node's address index
+                    # writes a spend at this block (served to protocol 1.14 clients).
+                    put_state(STATE_PRUNED_HIST + cache_value[:HASHX_LEN] + height.to_bytes(4, 'big')
+                              + tx_hash_ + to_le_uint32(idx_), cache_value[-12:])
                 st['live'] -= len(coin_keys)
                 st['pruned_coins'] += len(coin_keys)
                 st['rights'] -= rights
@@ -1458,6 +1473,12 @@ class BlockProcessor:
                         # Get the raw script bytes ending ptr from the previous opcode.
                         script_hash_end = ops[op_ptr - 1][1]
                         hashX = script_hashX(txout.pk_script[:script_hash_end])
+                        if script_hash_end == 25 and av2.is_assetauth_shape(txout.pk_script[:25]) \
+                                and not self.is_active('assets_v2', height):
+                            # Before assets_v2 this base is no token-controlled holder; for vote
+                            # token rights the node credits the key hash of the same bytes.
+                            put_state(STATE_HOLDER_ALIAS + tx_hash + to_le_uint32(idx),
+                                      script_hashX(b'\x76\xa9\x14' + txout.pk_script[3:23] + b'\x88\xac'))
                     else:
                         # There is no OP_RVN_ASSET. Hash as-is.
                         hashX = script_hashX(txout.pk_script)
