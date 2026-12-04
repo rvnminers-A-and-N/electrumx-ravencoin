@@ -83,6 +83,9 @@ class Coin:
     GENESIS_ACTIVATION = 100_000_000
     # Peer discovery
     PEER_DEFAULT_PORTS = {'t': '50001', 's': '50002'}
+    # Genesis hashes a class once had by mistake: a DB that stored one still opens (db.py).
+    LEGACY_GENESIS_HASHES = ()
+    WIF_BYTE = bytes.fromhex('80')
     PEERS = []
 
     ESTIMATEFEE_MODES = (None, 'CONSERVATIVE', 'ECONOMICAL')

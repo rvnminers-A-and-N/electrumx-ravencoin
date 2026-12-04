@@ -1083,7 +1083,11 @@ class DB:
             if not isinstance(state, dict):
                 raise self.DBError('failed reading state from DB')
             
-            if state['genesis'] != self.coin.GENESIS_HASH:
+            if state['genesis'] in getattr(self.coin, 'LEGACY_GENESIS_HASHES', ()):
+                # A value this class used to have by mistake; the next flush stores the right one.
+                self.logger.warning(f'DB genesis hash {state["genesis"]} was a wrong constant; '
+                                    f'it becomes {self.coin.GENESIS_HASH}')
+            elif state['genesis'] != self.coin.GENESIS_HASH:
                 raise self.DBError(f'DB genesis hash {state["genesis"]} does not match '
                                    f'coin {self.coin.GENESIS_HASH}')
 
