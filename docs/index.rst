@@ -44,6 +44,7 @@ Documentation
    HOWTO
    environment
    protocol
+   protocol-assets-v2
    peer_discovery
    rpc-interface
    architecture
