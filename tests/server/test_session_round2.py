@@ -82,3 +82,43 @@ def test_pruned_coins_in_history_from_1_14():
             assert h[2]['vote_prune'] == {'tx_hash': hash_to_hex_str(coin), 'tx_pos': 1,
                                           'asset': 'ACME^BOARD', 'value': 700}
             assert st != old_status
+
+
+def client_asset_status(meta):
+    '''What a 1.13 wallet computes from a get_meta reply (Electrum's asset_status plus
+    ':' + v2.state_hash when present).'''
+    import hashlib
+    h = ''.join([str(meta['sats_in_circulation']), str(meta['divisions']),
+                 str(bool(meta['reissuable'])), str(bool(meta['has_ipfs']))])
+    if meta['has_ipfs']:
+        h += meta['ipfs']
+    if 'state_hash' in meta.get('v2', {}):
+        h += ':' + meta['v2']['state_hash']
+    return hashlib.sha256(h.encode('ascii')).hexdigest()
+
+
+def test_asset_status_recomputable_from_get_meta():
+    meta = {'sats_in_circulation': 100_000_000_000, 'divisions': 0, 'reissuable': True, 'has_ipfs': False,
+            'source': {'tx_hash': '00' * 32, 'tx_pos': 1, 'height': 5}}
+    for stored in (b'', b'\x05' + b'\x01' * 20):        # no v2 record; some stored v2 state
+        for proto in ((1, 11), (1, 13), (1, 14)):
+            s = session(proto, 'RVN')
+            s.asset_get_meta = AsyncMock(return_value=dict(meta))
+            s.db = MagicMock(lookup_asset_status_v2=AsyncMock(return_value=stored),
+                             lookup_asset_v2=AsyncMock(return_value=None),
+                             lookup_asset_state=AsyncMock(return_value=None))
+            status = run(s.asset_status('ACME'))
+            if proto >= (1, 13):
+                reply = run(s.asset_get_meta_v2('ACME'))
+                assert len(reply['v2']['state_hash']) == 64
+                assert client_asset_status(reply) == status
+            else:
+                assert client_asset_status(meta) == status
+    # The status follows the stored state, and only it.
+    s = session((1, 13), 'RVN')
+    s.asset_get_meta = AsyncMock(return_value=dict(meta))
+    s.db = MagicMock(lookup_asset_status_v2=AsyncMock(return_value=b'a'))
+    first = run(s.asset_status('ACME'))
+    assert run(s.asset_status('ACME')) == first
+    s.db.lookup_asset_status_v2 = AsyncMock(return_value=b'b')
+    assert run(s.asset_status('ACME')) != first

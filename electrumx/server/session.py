@@ -1265,9 +1265,10 @@ class ElectrumX(SessionBase):
                 h += asset_data['ipfs']
             if self.protocol_tuple >= self.PROTOCOL_ASSETS_V2:
                 # 1.13: changes of the version 2 record (flags, hashes, burn counters, toll),
-                # of a vote's pruning state and of a vault's escrow change the status too.
-                # Older clients keep the legacy status, so they see no new notifications.
-                h += ':' + (await self.db.lookup_asset_status_v2(asset.encode('ascii'))).hex()
+                # of a vote's pruning state and of a vault's escrow change the status too,
+                # through get_meta's v2.state_hash, so a client can recompute the status
+                # from the reply. Older clients keep the legacy status.
+                h += ':' + await self.asset_state_hash(asset)
 
             status = sha256(h.encode('ascii')).hex()
         else:
@@ -2150,6 +2151,11 @@ class ElectrumX(SessionBase):
             out['vault']['created_height'] = rec['height']
         return out
 
+    async def asset_state_hash(self, name: str) -> str:
+        '''sha256 of the stored version 2 state of an asset (record, vote and vault state),
+        hex; get_meta's v2.state_hash and the second part of the 1.13 asset status.'''
+        return sha256(await self.db.lookup_asset_status_v2(name.encode('ascii'))).hex()
+
     async def asset_get_meta_v2(self, name: str, include_mempool=True):
         '''blockchain.asset.get_meta plus the version 2 fields (protocol 1.13).'''
         meta = await self.asset_get_meta(name, include_mempool)
@@ -2158,6 +2164,9 @@ class ElectrumX(SessionBase):
         rec = await self.db.lookup_asset_v2(name.encode('ascii'))
         meta = dict(meta)
         meta['v2'] = v2 = self.format_v2(name, meta, rec)
+        # The status of blockchain.asset.subscribe (1.13) is
+        # sha256(legacy status string || ':' || state_hash): computable from this reply.
+        v2['state_hash'] = await self.asset_state_hash(name)
         from electrumx.server.db import STATE_VOTE, STATE_VAULT
         if 'vote' in v2:
             raw = await self.db.lookup_asset_state(name.encode('ascii'), STATE_VOTE)
