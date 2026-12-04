@@ -850,6 +850,24 @@ class BlockProcessor:
             ipfs = dp.read_bytes(34) if has_ipfs else None
             return sats, div, reissuable, ipfs
 
+        def legacy_sources(b):
+            '''(outpoint, units outpoint, metadata outpoint) of a legacy record; 9 bytes each.'''
+            dp = DataParser(b)
+            dp.read_bytes(10)
+            if dp.read_int():
+                dp.read_bytes(34)
+            outpoint = dp.read_bytes(9)
+            div_outpoint = ipfs_outpoint = None
+            while not dp.is_finished():
+                source_type = dp.read_int()
+                if source_type == 0:
+                    div_outpoint = dp.read_bytes(9)
+                elif source_type == 1:
+                    ipfs_outpoint = dp.read_bytes(9)
+                else:
+                    raise ValueError(f'bad source type {source_type}')
+            return outpoint, div_outpoint, ipfs_outpoint
+
         def encode_legacy(sats, div, reissuable, ipfs, idx_b, tx_numb_):
             return (to_le_uint64(sats) + bytes([div, 1 if reissuable else 0])
                     + ((b'\x01' + ipfs) if ipfs else b'\0') + idx_b + tx_numb_)
@@ -960,8 +978,13 @@ class BlockProcessor:
             if legacy is None:
                 raise ChainError(f'update of {name} without a record')
             total, div, reiss, ipfs = decode_legacy(legacy)
+            old_outpoint, old_div_outpoint, old_ipfs_outpoint = legacy_sources(legacy)
             rec = v2_or_legacy(asset_id)
             op = info['op']
+            # As for a legacy reissue, the record keeps pointing at the outputs that set the
+            # units and the metadata when this R leaves them unchanged (wallets verify them).
+            use_old_div = info['units'] == 0xff
+            use_old_ipfs = not info['metadata'] and ipfs is not None
             if op == av2.UPDATE_REISSUE:
                 total += info['amount']
                 if info['units'] != 0xff:
@@ -975,12 +998,15 @@ class BlockProcessor:
             rec['remintable'] = info['remintable']
             if info['metadata']:
                 rec['metadata'] = info['metadata']
+                # A CIDv1 has no legacy form: version 1 clients see no metadata.
                 ipfs = legacy_ipfs(info['metadata'])
             if info['permanent']:
                 rec['permanent'] = info['permanent']
             if info['toll'] is not None:
                 rec['toll'] = av2.encode_toll(info['toll'])
-            put_legacy(asset_id, encode_legacy(total, div, reiss, ipfs, idx_b, tx_numb_))
+            put_legacy(asset_id, encode_legacy(total, div, reiss, ipfs, idx_b, tx_numb_)
+                       + ((b'\0' + (old_div_outpoint or old_outpoint)) if use_old_div else b'')
+                       + ((b'\x01' + (old_ipfs_outpoint or old_outpoint)) if use_old_ipfs else b''))
             put_v2(asset_id, rec)
             put_metadata_history(asset_id + idx_b + tx_numb_, to_le_uint64(info['amount'])
                                  + bytes([info['units']]) + (legacy_ipfs(info['metadata']) or b''))
