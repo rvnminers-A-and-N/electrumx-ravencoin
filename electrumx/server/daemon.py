@@ -234,6 +234,10 @@ class Daemon(object):
     async def estimatesmartfee(self, conf_target, estimate_mode='CONSERVATIVE'):
         return await self._send_single('estimatesmartfee', (conf_target, estimate_mode))
 
+    async def getvaultvote(self, name):
+        """The node's binding proposal of a vault asset (vault_assets nodes only)."""
+        return await self._send_single('getvaultvote', (name, ))
+
     async def getrawtransaction(self, hex_hash, verbose=False):
         '''Return the serialized raw transaction with the given hash.'''
         # Cast to int because some coin daemons are old and require it

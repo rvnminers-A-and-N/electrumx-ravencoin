@@ -1042,6 +1042,7 @@ class ElectrumX(SessionBase):
         self.connection.max_response_size = self.env.max_send
         self.hashX_subs = {}
         self.asset_subs = set()
+        self.asset_subs_status = {}
         self.qualifier_tag_subs = set()
         self.h160_tag_subs = set()
         self.broadcast_subs = set()
@@ -1127,11 +1128,19 @@ class ElectrumX(SessionBase):
         touched_assets = assets.intersection(self.asset_subs)
         if touched_assets:
             method = 'blockchain.asset.subscribe'
+            sent = 0
             for asset in touched_assets:
                 status = await self.asset_status(asset)
+                # Only a changed status is news: a 1.11 client must not hear of changes of
+                # the version 2 state it cannot see (its status leaves them out).
+                if self.asset_subs_status.get(asset) == status:
+                    continue
+                self.asset_subs_status[asset] = status
                 await self.send_notification(method, (asset, status))
-            es = '' if len(touched_assets) == 1 else 's'
-            self.logger.info(f'notified of {len(touched_assets):,d} reissued asset{es}')
+                sent += 1
+            if sent:
+                es = '' if sent == 1 else 's'
+                self.logger.info(f'notified of {sent:,d} changed asset{es}')
 
         touched_qualifier_tags = q.intersection(self.qualifier_tag_subs)
         if touched_qualifier_tags:
@@ -1252,6 +1261,11 @@ class ElectrumX(SessionBase):
             h = ''.join([str(sats), str(div_amt), str(reissuable), str(has_ipfs)])
             if has_ipfs:
                 h += asset_data['ipfs']
+            if self.protocol_tuple >= self.PROTOCOL_ASSETS_V2:
+                # 1.13: changes of the version 2 record (flags, hashes, burn counters, toll),
+                # of a vote's pruning state and of a vault's escrow change the status too.
+                # Older clients keep the legacy status, so they see no new notifications.
+                h += ':' + (await self.db.lookup_asset_status_v2(asset.encode('ascii'))).hex()
 
             status = sha256(h.encode('ascii')).hex()
         else:
@@ -1391,10 +1405,12 @@ class ElectrumX(SessionBase):
         check_asset(asset)
         result = await self.asset_status(asset)
         self.asset_subs.add(asset)
+        self.asset_subs_status[asset] = result
         return result
 
     async def asset_unsubscribe(self, asset):
         check_asset(asset)
+        self.asset_subs_status.pop(asset, None)
         return self.asset_subs.discard(asset) is not None
 
     async def subscribe_qualifier_tagging(self, qualifier):
@@ -1489,7 +1505,11 @@ class ElectrumX(SessionBase):
         self.bump_cost(1.0 + len(utxos) / 50)
         include_names = asset is True or (asset is not False and not isinstance(asset, str))
         if include_names:
-            return {(k or 'rvn'): {'confirmed': confirmed[k], 'unconfirmed': unconfirmed[k]} for k in set(confirmed.keys()).union(unconfirmed.keys()).union(must_have_names)}
+            # The coin's own entry: its short name for 1.13 clients ('evr' on Evrmore); older
+            # clients keep the 'rvn' key this server always used, on both chains.
+            coin_key = (self.coin.SHORTNAME.lower() if self.protocol_tuple >= self.PROTOCOL_ASSETS_V2
+                        else 'rvn')
+            return {(k or coin_key): {'confirmed': confirmed[k], 'unconfirmed': unconfirmed[k]} for k in set(confirmed.keys()).union(unconfirmed.keys()).union(must_have_names)}
         else:
             confirmed = 0 if len(confirmed) == 0 else confirmed[list(confirmed.keys())[0]]
             unconfirmed = 0 if len(unconfirmed) == 0 else unconfirmed[list(unconfirmed.keys())[0]]
@@ -2108,8 +2128,42 @@ class ElectrumX(SessionBase):
             return meta
         rec = await self.db.lookup_asset_v2(name.encode('ascii'))
         meta = dict(meta)
-        meta['v2'] = self.format_v2(name, meta, rec)
+        meta['v2'] = v2 = self.format_v2(name, meta, rec)
+        from electrumx.server.db import STATE_VOTE, STATE_VAULT
+        if 'vote' in v2:
+            raw = await self.db.lookup_asset_state(name.encode('ascii'), STATE_VOTE)
+            if raw:
+                st = av2.decode_vote_state(raw)
+                v2['vote'].update(live_coins=st['live'], rights_rows=st['rights'],
+                                  pruned=st['pruned'], pruned_coins=st['pruned_coins'],
+                                  pruned_rights_rows=st['pruned_rights'],
+                                  pruned_height=st['pruned_height'] or None,
+                                  prune_from=av2.vote_prune_from(st))
+        if 'vault' in v2:
+            raw = await self.db.lookup_asset_state(name.encode('ascii'), STATE_VAULT)
+            if raw:
+                v2['vault']['state'] = av2.vault_view(av2.decode_vault_state(raw), self.db.state.height)
         return meta
+
+    async def vault_get_info(self, name: str):
+        '''blockchain.asset.vault.get_info (1.13): the escrow state of a vault asset ^NAME,
+        settled to the tip as the node's getvaultinfo; the open binding proposal comes from
+        the node (getvaultvote), not from the index.'''
+        check_asset(name)
+        if name[:1] != '^':
+            raise RPCError(BAD_REQUEST, f'{name} is not a vault asset name')
+        from electrumx.server.db import STATE_VAULT
+        raw = await self.db.lookup_asset_state(name.encode('ascii'), STATE_VAULT)
+        self.bump_cost(0.5)
+        if not raw:
+            return None
+        out = {'name': name, 'base': name[1:], 'owner_token': name[1:] + '!'}
+        out.update(av2.vault_view(av2.decode_vault_state(raw), self.db.state.height))
+        try:
+            out['proposal'] = await self.daemon_request('getvaultvote', name)
+        except Exception:
+            out['proposal'] = None
+        return out
 
     async def mineable_get_info(self, name: str):
         check_asset(name)
@@ -2350,6 +2404,7 @@ class ElectrumX(SessionBase):
                 'blockchain.tag.address.check': self.tag_check_address,
                 'blockchain.asset.mineable.get_info': self.mineable_get_info,
                 'blockchain.asset.vote.get_info': self.vote_get_info,
+                'blockchain.asset.vault.get_info': self.vault_get_info,
                 'blockchain.assetauth.address': self.assetauth_address,
             })
 

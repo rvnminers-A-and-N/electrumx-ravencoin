@@ -683,3 +683,264 @@ def calculate_toll(tollable: int, toll_amount: int) -> int:
     if tollable <= 0 or toll_amount <= 0:
         return 0
     return min(10 ** 17, max(5000, tollable * toll_amount // COIN))
+
+
+# ---------------------------------------------------------------- vote token state (VT-7)
+
+VOTE_PRUNE_DELAY = 60          # pruning starts at E + 61
+VOTE_PRUNE_PER_BLOCK = 1000    # coins plus rights rows per block, over all votes
+
+
+def new_vote_state(reg: dict, reg_height: int) -> dict:
+    '''What the server keeps of a vote to follow the node's pruning (vote-tokens spec 7.4).'''
+    return {'end': reg['end_height'], 'snapshot': reg['snapshot_height'] or reg_height,
+            'source': reg['source'], 'live': 0, 'rights': 0, 'pruned_coins': 0,
+            'pruned_rights': 0, 'pruned': False, 'pruned_height': 0}
+
+
+def encode_vote_state(st: dict) -> bytes:
+    return (bytes([1, 1 if st['pruned'] else 0])
+            + struct.pack('<IIQQQQI', st['end'], st['snapshot'], st['live'], st['rights'],
+                          st['pruned_coins'], st['pruned_rights'], st['pruned_height'])
+            + _vb(st['source']))
+
+
+def decode_vote_state(b: bytes) -> dict:
+    rd = _Reader(b)
+    if rd.u8() != 1:
+        raise AssetV2Error('vote state format')
+    pruned = bool(rd.u8())
+    end, snap, live, rights, pc, pr, ph = struct.unpack('<IIQQQQI', rd.take(struct.calcsize('<IIQQQQI')))
+    source = _rvb(rd)
+    rd.end()
+    return {'end': end, 'snapshot': snap, 'source': source, 'live': live, 'rights': rights,
+            'pruned_coins': pc, 'pruned_rights': pr, 'pruned': pruned, 'pruned_height': ph}
+
+
+def join_names(names) -> bytes:
+    return b''.join(_vb(n) for n in names)
+
+
+def split_names(b: bytes):
+    rd = _Reader(b)
+    out = []
+    while rd.pos < len(b):
+        out.append(_rvb(rd))
+    return out
+
+
+def vote_prune_from(st: dict) -> int:
+    return st['end'] + VOTE_PRUNE_DELAY + 1
+
+
+def vote_in_credit_window(st: dict, height: int) -> bool:
+    return st['snapshot'] < height <= st['end']
+
+
+def vote_source_matches(source: bytes, asset_name: bytes) -> bool:
+    '''VoteTokenSourceMatches: the source itself, or any unique of a source ending in #.'''
+    if not source:
+        return False
+    if source.endswith(b'#'):
+        return len(asset_name) > len(source) and asset_name.startswith(source) \
+            and b'#' in asset_name and b'/' not in asset_name[len(source):]
+    return asset_name == source
+
+
+def is_vote_token_name(name: bytes) -> bool:
+    return b'^' in name[1:] and name[:1] != b'^'
+
+
+def vote_coin_sort_key(tx_hash: bytes, idx: int) -> bytes:
+    '''COutPoint order: the txid in internal byte order, then the index.'''
+    return tx_hash + idx.to_bytes(4, 'big')
+
+
+def plan_vote_pruning(height: int, votes, coins_of):
+    '''VT-7 for one block, as CVoteRegistry::PruneAtEndOfBlock.
+
+    votes: (name, state) in name byte order (unpruned ones; others are skipped);
+    coins_of(name, limit): the first `limit` live coin keys of the vote in outpoint order.
+    Returns [(name, [coin keys removed], rights removed, now pruned)].
+    '''
+    budget = VOTE_PRUNE_PER_BLOCK
+    plan = []
+    for name, st in votes:
+        if st['pruned'] or height < vote_prune_from(st):
+            continue
+        coins, rights = [], 0
+        if budget > 0:
+            coins = list(coins_of(name, min(budget, st['live'])))
+            budget -= len(coins)
+        if budget > 0:
+            rights = min(budget, st['rights'])
+            budget -= rights
+        done = len(coins) == st['live'] and rights == st['rights']
+        plan.append((name, coins, rights, done))
+        if budget <= 0:
+            break
+    return plan
+
+
+# ---------------------------------------------------------------- vault escrow state
+
+VAULT_RATE_SCALE = 10 ** 9
+
+
+INT64_MAX = 2 ** 63 - 1
+
+
+def muldiv(a: int, b: int, c: int, up: bool = False) -> int:
+    """VaultMulDiv: exact, -1 for a negative input or a result above INT64_MAX."""
+    if a < 0 or b < 0 or c <= 0:
+        return -1
+    r = (a * b + (c - 1 if up else 0)) // c
+    return -1 if r > INT64_MAX else r
+
+
+def vault_face_down(u: int, fund: int, circulating: int) -> int:
+    if u <= 0 or circulating <= 0:
+        return 0
+    return fund if u >= circulating else muldiv(u, fund, circulating)
+
+
+def vault_face_up(u: int, fund: int, circulating: int) -> int:
+    if u <= 0 or circulating <= 0:
+        return 0
+    return muldiv(u, fund, circulating, True)
+
+
+def new_vault_state(mint: dict, height: int) -> dict:
+    return {'flags': mint['flags'] & 0x1f, 'units': mint['units'], 'total': mint['amount'], 'melted': 0,
+            'fund': mint['fund'], 'reserve': mint['reserve'], 'period': mint['period'],
+            'rate': mint['rate'], 'fixed': mint['fixed'], 'interest_script': mint['interest_script'],
+            'start': height, 'settled': 0, 'quorum_min': mint['quorum_min'],
+            'threshold_min': mint['threshold_min'], 'mint_height': height, 'last_op': 'mint',
+            'last_op_height': height}
+
+
+_VAULT_OPS_CODE = {v: k for k, v in VAULT_OPS.items()}
+
+
+def encode_vault_state(st: dict) -> bytes:
+    return (bytes([1, st['flags'], st['units'], _VAULT_OPS_CODE.get(st['last_op'], 0)])
+            + struct.pack('<qqqqIiqIIHHII', st['total'], st['melted'], st['fund'], st['reserve'],
+                          st['period'], st['rate'], st['fixed'], st['start'], st['settled'],
+                          st['quorum_min'], st['threshold_min'], st['mint_height'],
+                          st['last_op_height'])
+            + _vb(st['interest_script']))
+
+
+def decode_vault_state(b: bytes) -> dict:
+    rd = _Reader(b)
+    if rd.u8() != 1:
+        raise AssetV2Error('vault state format')
+    flags, units, last_op = rd.u8(), rd.u8(), rd.u8()
+    (total, melted, fund, reserve, period, rate, fixed, start, settled, qmin, tmin, mint_h,
+     last_h) = struct.unpack('<qqqqIiqIIHHII', rd.take(struct.calcsize('<qqqqIiqIIHHII')))
+    script = _rvb(rd)
+    rd.end()
+    return {'flags': flags, 'units': units, 'total': total, 'melted': melted, 'fund': fund,
+            'reserve': reserve, 'period': period, 'rate': rate, 'fixed': fixed,
+            'interest_script': script, 'start': start, 'settled': settled, 'quorum_min': qmin,
+            'threshold_min': tmin, 'mint_height': mint_h, 'last_op': VAULT_OPS.get(last_op, ''),
+            'last_op_height': last_h}
+
+
+def vault_circulating(st: dict) -> int:
+    return st['total'] - st['melted']
+
+
+def _vault_next_change(st: dict) -> int:
+    if vault_circulating(st) <= 0:
+        return 0
+    if st['rate'] > 0 or st['fixed'] > 0:
+        want = muldiv(st['fund'], st['rate'], VAULT_RATE_SCALE) + st['fixed']
+        return min(want, st['reserve'])
+    if st['rate'] < 0 or st['fixed'] < 0:
+        want = muldiv(st['fund'], -st['rate'], VAULT_RATE_SCALE) - st['fixed']
+        return -min(want, st['fund'])
+    return 0
+
+
+def vault_settle(st: dict, height: int) -> dict:
+    """settle(h) of spec section 7, as CVaultState::Settle: one step per period due, and a
+    step that moves nothing is a fixed point (VI-2)."""
+    st = dict(st)
+    if st['period'] == 0 or height <= st['start']:
+        return st
+    due = (height - st['start']) // st['period']
+    while st['settled'] < due:
+        change = _vault_next_change(st)
+        if change == 0:
+            st['settled'] = due
+            break
+        st['fund'] += change
+        st['reserve'] -= change
+        st['settled'] += 1
+    return st
+
+
+def vault_apply(st: dict, op: dict, height: int) -> dict:
+    '''The effect of a vault operation the node accepted (spec section 8 and 9.4), on the state
+    settled to the block's height (VI-1).'''
+    st = vault_settle(st, height)
+    kind = op['op']
+    if kind == 2:                                   # TOPUP
+        st['fund'] += op['deposit']
+    elif kind == 3:                                 # MELT
+        st['fund'] -= op['payout']
+        st['melted'] += op['amount']
+    elif kind == 4:                                 # UNMELT
+        st['fund'] += op['deposit']
+        st['melted'] -= op['amount']
+    elif kind == 5:                                 # REMINT
+        st['fund'] += op['deposit']
+        st['total'] += op['amount']
+        st['flags'] = op['flags'] & 0x1f
+        if op['units'] != 0xff:
+            st['units'] = op['units']
+    elif kind == 6:                                 # RESERVE
+        st['reserve'] += op['deposit']
+    elif kind == 7:                                 # WITHDRAW
+        st['reserve'] -= op['amount']
+    elif kind == 8:                                 # EXECUTE
+        action = op['action']
+        st['fund'] += op['deposit']
+        if action == 1:
+            st['melted'] -= op['amount']
+        elif action == 2:
+            st['total'] += op['amount']
+        elif action == 3:
+            st.update(period=op['period'], rate=op['rate'], fixed=op['fixed'],
+                      interest_script=op['interest_script'], start=height, settled=0)
+        elif action == 4:
+            st['reserve'] -= op['amount']
+    st['last_op'] = VAULT_OPS.get(kind, '')
+    st['last_op_height'] = height
+    return st
+
+
+def vault_view(st: dict, height: int) -> dict:
+    '''The state settled to `height` with the derived numbers getvaultinfo reports.'''
+    s = vault_settle(st, height)
+    c = vault_circulating(s)
+    one = 10 ** 8                   # one unit, in the smallest amounts
+    nxt = vault_settle(st, height + 1)
+    boundary = (s['start'] + (s['settled'] + 1) * s['period']) if s['period'] else None
+    return {
+        'flags': {'remintable': bool(s['flags'] & 1), 'unmelt_by_vote': bool(s['flags'] & 2),
+                  'zero_remint_by_vote': bool(s['flags'] & 4), 'terms_by_vote': bool(s['flags'] & 8),
+                  'metadata_mutable': bool(s['flags'] & 16)},
+        'units': s['units'], 'total': s['total'], 'melted': s['melted'], 'circulating': c,
+        'fund': s['fund'], 'reserve': s['reserve'], 'escrow': s['fund'] + s['reserve'],
+        'face_value': vault_face_down(min(one, c), s['fund'], c) if c else 0,
+        'face_value_exact': {'fund': s['fund'], 'circulating': c},
+        'terms': {'period': s['period'], 'rate': s['rate'], 'fixed': s['fixed'],
+                  'interest_script': s['interest_script'].hex(), 'start': s['start'],
+                  'settled': s['settled'], 'next_boundary': boundary},
+        'settled_to': height, 'next_block': {'fund': nxt['fund'], 'reserve': nxt['reserve']},
+        'quorum_min': s['quorum_min'], 'threshold_min': s['threshold_min'],
+        'mint_height': s['mint_height'], 'last_operation': s['last_op'],
+        'last_operation_height': s['last_op_height'],
+    }

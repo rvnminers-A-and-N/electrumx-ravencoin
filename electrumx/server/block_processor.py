@@ -16,6 +16,7 @@ import logging
 import os
 import pylru
 import traceback
+import bisect
 from collections import defaultdict
 from datetime import datetime
 from asyncio import sleep
@@ -45,6 +46,8 @@ from electrumx.server.db import (
     PREFIX_HASHX_LOOKUP
 )
 from electrumx.server.db import V2_SUFFIX, V2_UNDO_MARK
+from electrumx.server.db import (STATE_UNDO_MARK, STATE_VOTE_COIN, STATE_VOTE_RIGHT, STATE_VOTE,
+                                 STATE_VAULT, STATE_VOTE_LIST, STATE_PRUNED_AT)
 from electrumx.server.env import Env
 from electrumx.server.daemon import Daemon
 
@@ -390,6 +393,9 @@ class BlockProcessor:
         self.asset_metadata = {}
         self.asset_metadata_undos = []
         self.asset_metadata_deletes = []
+        # Keys of asset_metadata deleted since the last flush (state keys next to the records:
+        # vote token and vault state, see the STATE_* suffixes in db.py).
+        self.state_key_deletes = set()
         self.asset_metadata_history = {}
         self.asset_metadata_history_undos = []
         self.asset_metadata_history_deletes = []
@@ -644,6 +650,37 @@ class BlockProcessor:
         size_remaining = (max(self.coin.CHAIN_SIZE - self.state.chain_size, 0) +
                           tail_blocks * self.coin.AVG_BLOCK_SIZE)
         await run_in_thread(self.db.flush_dbs, self.flush_data(), flush_utxos, size_remaining)
+        self.state_key_deletes.clear()
+
+    # - State keys (vote tokens, vault assets): kept under PREFIX_METADATA next to the records,
+    #   undone through the metadata undo stream (STATE_UNDO_MARK entries).
+    def get_state_key(self, key: bytes):
+        v = self.asset_metadata.get(key)
+        if v is not None:
+            return v
+        if PREFIX_METADATA + key in self.state_key_deletes:
+            return None
+        return self.db.asset_db.get(PREFIX_METADATA + key)
+
+    def set_state_key(self, key: bytes, value):
+        if value is None:
+            self.asset_metadata.pop(key, None)
+            self.asset_metadata_deletes.append(PREFIX_METADATA + key)
+            self.state_key_deletes.add(PREFIX_METADATA + key)
+        else:
+            self.asset_metadata[key] = value
+            self.state_key_deletes.discard(PREFIX_METADATA + key)
+
+    def iter_state_keys(self, prefix: bytes, limit: int):
+        '''The first `limit` state keys under prefix, in byte order, flushed or not.'''
+        out = set()
+        for db_key, _v in self.db.asset_db.iterator(prefix=PREFIX_METADATA + prefix):
+            if db_key not in self.state_key_deletes:
+                out.add(db_key[len(PREFIX_METADATA):])
+        for key in self.asset_metadata:
+            if key.startswith(prefix):
+                out.add(key)
+        return sorted(out)[:limit]
 
     async def check_cache_size_loop(self):
         '''Signal to flush caches if they get too big.'''
@@ -907,6 +944,160 @@ class BlockProcessor:
             return not (name[:1] in (b'#', b'&', b'^') or b'!' in name or b'#' in name
                         or b'~' in name or b'^' in name)
 
+        # ---- state keys with undo (vote tokens VT-7, vault escrow)
+        state_keys_touched = set()
+
+        def put_state(key, value):
+            if key not in state_keys_touched:
+                state_keys_touched.add(key)
+                prior = self.get_state_key(key) or b''
+                internal_metadata_undo_info.append(key[:4] + bytes([STATE_UNDO_MARK, len(key) - 4])
+                                                   + key[4:] + to_le_uint32(len(prior)) + prior)
+            self.set_state_key(key, value)
+
+        # Votes not yet pruned, loaded once per block when the chain has any.
+        vote_cache = None          # name -> [asset_id, state, dirty]
+
+        def votes():
+            nonlocal vote_cache
+            if vote_cache is None:
+                vote_cache = {}
+                raw = self.get_state_key(STATE_VOTE_LIST)
+                for name in av2.split_names(raw or b''):
+                    vid = lookup_or_add_asset_id(name)
+                    vote_cache[name] = [vid, av2.decode_vote_state(self.get_state_key(vid + STATE_VOTE)), False]
+            return vote_cache
+
+        def save_votes():
+            if not vote_cache:
+                return
+            changed = False
+            for name, item in vote_cache.items():
+                if item[2]:
+                    put_state(item[0] + STATE_VOTE, av2.encode_vote_state(item[1]))
+                    add_asset_touched(name.decode('ascii'))
+                    changed = True
+            if changed:
+                live = sorted(n for n, it in vote_cache.items() if not it[1]['pruned'])
+                put_state(STATE_VOTE_LIST, av2.join_names(live) if live else None)
+
+        def coin_height(tx_numb_: bytes) -> int:
+            n = int.from_bytes(tx_numb_, 'little')
+            if n >= self.state.tx_count:
+                return height
+            return bisect.bisect_right(self.db.tx_counts, n)
+
+        names_by_id = {}
+
+        def name_of(asset_id):
+            name = names_by_id.get(asset_id)
+            if name is None:
+                name = self.db.get_asset_for_id(asset_id)
+                if name is None:
+                    name = next((k for k, v in self.new_asset_ids.items() if v == asset_id), None)
+                names_by_id[asset_id] = name
+            return name
+
+        def vote_on_spend(prev_hash, prev_idx, cache_value):
+            '''A spent coin: a vote coin leaves the live index; a source coin from at or before
+            the snapshot credits its holder (a rights row, VC-1).'''
+            asset_id = cache_value[-4:]
+            if asset_id == NULL_U32 or not votes():
+                return
+            name = name_of(asset_id)
+            if not name:
+                return
+            if av2.is_vote_token_name(name):
+                item = vote_cache.get(name)
+                if item is None:
+                    return
+                key = item[0] + STATE_VOTE_COIN + av2.vote_coin_sort_key(prev_hash, prev_idx)
+                if self.get_state_key(key) is not None:
+                    put_state(key, None)
+                    item[1]['live'] -= 1
+                    item[2] = True
+                return
+            amount = unpack_le_uint64(cache_value[-12:-4])[0]
+            if amount <= 0:
+                return
+            hashX = cache_value[:HASHX_LEN]
+            c_height = None
+            for vname, item in vote_cache.items():
+                st = item[1]
+                if st['pruned'] or not av2.vote_in_credit_window(st, height) \
+                        or not av2.vote_source_matches(st['source'], name):
+                    continue
+                if c_height is None:
+                    c_height = coin_height(cache_value[HASHX_LEN:HASHX_LEN + 5])
+                if c_height > st['snapshot']:
+                    continue
+                key = item[0] + STATE_VOTE_RIGHT + hashX
+                if self.get_state_key(key) is None:
+                    put_state(key, b'\x01')
+                    st['rights'] += 1
+                    item[2] = True
+
+        def vote_on_output(asset_name, tx_hash_, idx_):
+            item = votes().get(asset_name)
+            if item is None:
+                return
+            put_state(item[0] + STATE_VOTE_COIN + av2.vote_coin_sort_key(tx_hash_, idx_), b'\x01')
+            item[1]['live'] += 1
+            item[2] = True
+
+        def prune_votes():
+            '''VT-7 at the end of the block; the removed coins leave the UTXO set and their undo
+            entries follow those of the block's inputs.'''
+            nonlocal utxo_count_delta
+            if not votes():
+                return
+            ordered = sorted(vote_cache.items())
+            plan = av2.plan_vote_pruning(
+                height, [(n, it[1]) for n, it in ordered],
+                lambda n, limit: self.iter_state_keys(vote_cache[n][0] + STATE_VOTE_COIN, limit))
+            removed = []
+            for name, coin_keys, rights, done in plan:
+                item = vote_cache[name]
+                st = item[1]
+                for key in coin_keys:
+                    outpoint = key[5:]
+                    tx_hash_, idx_ = outpoint[:32], int.from_bytes(outpoint[32:36], 'big')
+                    cache_value = spend_utxo(tx_hash_, idx_)
+                    internal_utxo_undo_info.append(cache_value)
+                    self.touched.add(cache_value[:HASHX_LEN])
+                    utxo_count_delta -= 1
+                    removed.append(tx_hash_ + to_le_uint32(idx_))
+                    put_state(key, None)
+                st['live'] -= len(coin_keys)
+                st['pruned_coins'] += len(coin_keys)
+                st['rights'] -= rights
+                st['pruned_rights'] += rights
+                if done:
+                    st['pruned'] = True
+                    st['pruned_height'] = height
+                item[2] = True
+            if removed:
+                put_state(STATE_PRUNED_AT + height.to_bytes(4, 'big'), b''.join(removed))
+
+        def vault_state_op(op, asset_id):
+            key = asset_id + STATE_VAULT
+            if op['op'] == 1:
+                st = av2.new_vault_state(op, height)
+            else:
+                raw = self.get_state_key(key)
+                if raw is None:
+                    return
+                st = av2.vault_apply(av2.decode_vault_state(raw), op, height)
+            put_state(key, av2.encode_vault_state(st))
+            # The asset record of ^N holds total (melted units included), units and
+            # reissuable = remintable, as the node's getassetdata (vault spec section 10).
+            legacy = get_legacy(asset_id)
+            if legacy is not None:
+                _t, _div, _reiss, ipfs = decode_legacy(legacy)
+                head = 11 + (34 if ipfs else 0)     # sats, units, reissuable, ipfs; then the sources
+                new_head = encode_legacy(st['total'], st['units'], bool(st['flags'] & 1), ipfs, b'', b'')
+                put_legacy(asset_id, new_head + legacy[head:])
+
         def create_registered_asset(name, units, field, kind, extra, idx_b, tx_numb_):
             asset_id = lookup_or_add_asset_id(name, False)
             put_legacy(asset_id, encode_legacy(0, units, False, legacy_ipfs(field), idx_b, tx_numb_))
@@ -934,19 +1125,26 @@ class BlockProcessor:
                                             av2.V2_KIND_MINEABLE, payload, idx_b, tx_numb_)
                 elif payload[:4] == av2.MAGIC_VOTE and self.is_active('vote_tokens', height):
                     reg = av2.parse_vote_registration(payload)
-                    create_registered_asset(reg['name'], reg['units'], reg['document'],
-                                            av2.V2_KIND_VOTE, payload, idx_b, tx_numb_)
+                    vid = create_registered_asset(reg['name'], reg['units'], reg['document'],
+                                                  av2.V2_KIND_VOTE, payload, idx_b, tx_numb_)
+                    votes()[reg['name']] = [vid, av2.new_vote_state(reg, height), True]
                 elif payload[:3] == av2.MAGIC_VAULT and self.is_active('vault_assets', height):
                     op = av2.parse_vault(payload)
                     if op['op'] == 1:
-                        create_registered_asset(op['name'], op['units'], op['metadata'],
-                                                av2.V2_KIND_VAULT, payload, idx_b, tx_numb_)
+                        asset_id = create_registered_asset(op['name'], op['units'], op['metadata'],
+                                                           av2.V2_KIND_VAULT, payload, idx_b, tx_numb_)
+                        vault_state_op(op, asset_id)
                     else:
                         asset_id = lookup_or_add_asset_id(op['name'])
                         rec = v2_or_legacy(asset_id)
                         if op['op'] == 5 and op.get('metadata'):
                             rec['metadata'] = op['metadata']
+                        if op['op'] == 5:
+                            # REMINT may make the vault less remintable (flag bit 0, 1 -> 0 only).
+                            rec['remintable'] = bool(op['flags'] & 1)
+                            rec['metadata_mutable'] = bool(op['flags'] & 16)
                         put_v2(asset_id, rec)
+                        vault_state_op(op, asset_id)
                         add_asset_touched(op['name'].decode('ascii'))
             except (av2.AssetV2Error, ChainError, UnicodeDecodeError) as e:
                 logger.warning(f'height {height}: unreadable registration output: {e!r}')
@@ -1062,6 +1260,7 @@ class BlockProcessor:
                     utxo_count_delta -= 1
                     cache_value = spend_utxo(bytes(txin.prev_hash), txin.prev_idx)
                     internal_utxo_undo_info.append(cache_value)
+                    vote_on_spend(bytes(txin.prev_hash), txin.prev_idx, cache_value)
                     hashX = cache_value[:-17]
                     asset_id = cache_value[-4:]
                     assert len(hashX) == HASHX_LEN
@@ -1416,6 +1615,8 @@ class BlockProcessor:
                                         asset_id)
                                 amount_t, = unpack_le_uint64(sats)
                                 asset_out_sums[asset_id] += amount_t
+                                if av2.is_vote_token_name(asset_name):
+                                    vote_on_output(asset_name, tx_hash, idx)
                                 if burn_mint_script is not None and \
                                         txout.pk_script[:len(burn_mint_script)] == burn_mint_script and \
                                         burn_counts(asset_name):
@@ -1571,8 +1772,8 @@ class BlockProcessor:
                     name_b = self.db.get_asset_for_id(asset_id)
                     if name_b is None:
                         name_b = next((k for k, v in self.new_asset_ids.items() if v == asset_id), None)
-                    if not name_b or not (name_b[:1] in (b'&', b'^') or b'^' in name_b):
-                        continue
+                    if not name_b or not (name_b[:1] == b'&' or av2.is_vote_token_name(name_b)):
+                        continue                # vault totals follow their escrow state
                     legacy = get_legacy(asset_id)
                     if legacy is None:
                         continue
@@ -1585,6 +1786,10 @@ class BlockProcessor:
                 update_hashX_touched(hashXs)
                 append_tx_hash(tx_hash)
                 tx_num += 1
+
+        if self.is_active('vote_tokens', height):
+            prune_votes()
+        save_votes()
 
         # Do this first - it uses the prior state
         self.tx_hashes.append(b''.join(tx_hashes))
@@ -1635,6 +1840,13 @@ class BlockProcessor:
                 n = int.from_bytes(undo_raw[pos + 5:pos + 7], 'little')
                 key, metadata = asset_id + V2_SUFFIX, undo_raw[pos + 7:pos + 7 + n]
                 pos += 7 + n
+            elif mark == STATE_UNDO_MARK:
+                klen = undo_raw[pos + 5]
+                key = asset_id + undo_raw[pos + 6:pos + 6 + klen]
+                q = pos + 6 + klen
+                n = int.from_bytes(undo_raw[q:q + 4], 'little')
+                metadata = undo_raw[q + 4:q + 4 + n]
+                pos = q + 4 + n
             else:
                 key, metadata = asset_id, undo_raw[pos + 5:pos + 5 + mark]
                 pos += 5 + mark
@@ -1644,10 +1856,9 @@ class BlockProcessor:
             if asset:
                 assets_touched.add(asset.decode())
             if not metadata:
-                self.asset_metadata.pop(key, None)
-                self.asset_metadata_deletes.append(PREFIX_METADATA + key)
+                self.set_state_key(key, None)
             else:
-                self.asset_metadata[key] = metadata
+                self.set_state_key(key, metadata)
         data_parser = DataParser(self.db.read_metadata_history_undo_info(height))
         while not data_parser.is_finished():
             key = data_parser.read_bytes(4 + 4 + 5)
@@ -1793,6 +2004,14 @@ class BlockProcessor:
 
         count = 0
         utxo_count_delta = 0
+        # VT-7: coins the block's vote pruning removed; their undo entries follow the inputs'.
+        pruned = self.db.asset_db.get(PREFIX_METADATA + STATE_PRUNED_AT + block.height.to_bytes(4, 'big')) or b''
+        for i in range(len(pruned) // 36 - 1, -1, -1):
+            n -= undo_entry_len
+            undo_item = undo_info[n:n + undo_entry_len]
+            put_utxo(pruned[i * 36:(i + 1) * 36], undo_item)
+            touched_add(undo_item[:-17])
+            utxo_count_delta += 1
         with block as block:
             self.ok = False
             for tx, tx_hash in block.iter_txs_reversed():

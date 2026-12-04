@@ -78,6 +78,22 @@ PREFIX_ASSOCIATION_HISTORY_UNDO = b'r'
 # metadata undo stream: asset id, V2_UNDO_MARK, 2-byte length, prior record (empty: none).
 V2_SUFFIX = b'\x02'
 V2_UNDO_MARK = 0xfe
+# State kept next to the records (vote tokens VT-7, vault escrow), under PREFIX_METADATA:
+#   asset id + STATE_VOTE           the vote's pruning state (assets_v2.encode_vote_state)
+#   asset id + STATE_VOTE_COIN + txid + index (big-endian)   a live vote coin, in COutPoint order
+#   asset id + STATE_VOTE_RIGHT + hashX                       a rights row of the vote (VC-1)
+#   asset id + STATE_VAULT          the vault's escrow state (assets_v2.encode_vault_state)
+#   STATE_VOTE_LIST                 names of the votes not yet pruned
+#   STATE_PRUNED_AT + height (big-endian)   outpoints the block's pruning removed (for backup)
+# Their undo entries share the metadata undo stream: asset id (4) || STATE_UNDO_MARK ||
+# u8 key length || rest of the key || u32 length || prior value (empty: the key was absent).
+STATE_UNDO_MARK = 0xfd
+STATE_VOTE_COIN = b'\x03'
+STATE_VOTE_RIGHT = b'\x04'
+STATE_VOTE = b'\x05'
+STATE_VAULT = b'\x06'
+STATE_VOTE_LIST = NULL_U32 + b'\x07'
+STATE_PRUNED_AT = NULL_U32 + b'\x08'
 
 # Ensure we are not mashing prefixs
 _utxo_db_prefixes = [
@@ -1623,6 +1639,31 @@ class DB:
             return None
         b = self.asset_db.get(PREFIX_METADATA + asset_id + V2_SUFFIX)
         return decode_record(b) if b else None
+
+    def read_asset_state(self, asset_name: bytes, suffix: bytes):
+        '''A state key of an asset (STATE_VOTE, STATE_VAULT), raw, or None.'''
+        asset_id = self.get_id_for_asset(asset_name)
+        if asset_id is None:
+            return None
+        return self.asset_db.get(PREFIX_METADATA + asset_id + suffix)
+
+    def read_asset_status_v2(self, asset_name: bytes) -> bytes:
+        '''The stored version 2 state of an asset (record, vote and vault state), for the
+        protocol 1.13 asset status: it changes exactly when one of them changes.'''
+        asset_id = self.get_id_for_asset(asset_name)
+        if asset_id is None:
+            return b''
+        out = b''
+        for suffix in (V2_SUFFIX, STATE_VOTE, STATE_VAULT):
+            v = self.asset_db.get(PREFIX_METADATA + asset_id + suffix)
+            out += len(v or b'').to_bytes(4, 'little') + (v or b'')
+        return out
+
+    async def lookup_asset_status_v2(self, asset_name: bytes) -> bytes:
+        return await run_in_thread(self.read_asset_status_v2, asset_name)
+
+    async def lookup_asset_state(self, asset_name: bytes, suffix: bytes):
+        return await run_in_thread(self.read_asset_state, asset_name, suffix)
 
     async def lookup_asset_v2(self, asset_name: bytes):
         return await run_in_thread(self.read_asset_v2, asset_name)
