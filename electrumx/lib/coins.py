@@ -375,3 +375,51 @@ class RavencoinRegtest(RavencoinTestnet):
     @classmethod
     def static_header_offset(cls, height):
         return height * cls.BASIC_HEADER_SIZE
+
+
+class RavencoinDevnet(RavencoinTestnet):
+    '''Development chain (-devnet): SHA256d from genesis, 80-byte headers, every deployment
+    always active. Values from CDevNetParams (integration/all devnet: genesis
+    of feat/devnet, P2AH prefix and the newer burn addresses).'''
+    NET = "devnet"
+    XPUB_VERBYTES = bytes.fromhex("04080135")      # "rdub"
+    XPRV_VERBYTES = bytes.fromhex("0407FCF9")      # "rdrv"
+    P2PKH_VERBYTE = bytes([90])                    # 'd'
+    P2SH_VERBYTES = [bytes([125])]                 # 's'
+    WIF_BYTE = bytes([226])
+    P2AH_VERBYTE = bytes([100])                    # 'h'
+    BURN_MINT_ADDRESS = 'dXBurnMintXXXXXXXXXXXXXXXXXXYr4cTP'
+    BURN_ADDRESSES = (
+        'dXissueAssetXXXXXXXXXXXXXXXXY55Vyw',
+        'dXReissueAssetXXXXXXXXXXXXXXUoKEfb',
+        'dXissueSubAssetXXXXXXXXXXXXXYtnvNP',
+        'dXissueUniqueAssetXXXXXXXXXXXEVxp7',
+        'dXissueMsgChanneLAssetXXXXXXUcoatt',
+        'dXissueQuaLifierXXXXXXXXXXXXYKfER3',
+        'dXissueSubQuaLifierXXXXXXXXXUHS367',
+        'dXissueRestrictedXXXXXXXXXXXYHBbyP',
+        'dXaddTagBurnXXXXXXXXXXXXXXXXZGC8ga',
+        'dXissueMineabLeAssetXXXXXXXXYKnNSP',
+        'dXBurnXXXXXXXXXXXXXXXXXXXXXXYZqDpo',
+        'dXBurnMintXXXXXXXXXXXXXXXXXXYr4cTP',
+    )
+    GENESIS_HASH = ('0000ce592b3f3c7fd11e100890a824d6'
+                    '2a78fff03e667b1b1c6ad78b28497f76')
+    X16RV2_ACTIVATION_TIME = 0xffffffff
+    KAWPOW_ACTIVATION_TIME = 0xffffffff
+    KAWPOW_ACTIVATION_HEIGHT = -1
+    CHAIN_SIZE = 0
+    CHAIN_SIZE_HEIGHT = 0
+    AVG_BLOCK_SIZE = 400
+    RPC_PORT = 28766
+    PEER_DEFAULT_PORTS = {'t': '50021', 's': '50022'}
+    PEERS = []
+    REORG_LIMIT = 1000
+
+    @classmethod
+    def static_header_offset(cls, height):
+        return height * cls.BASIC_HEADER_SIZE
+
+    @classmethod
+    def header_hash(cls, header):
+        return double_sha256(header)
