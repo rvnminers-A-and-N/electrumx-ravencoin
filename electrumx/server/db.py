@@ -102,6 +102,22 @@ STATE_VOTE_LIST = NULL_U32 + b'\x07'
 STATE_PRUNED_AT = NULL_U32 + b'\x08'
 STATE_PRUNED_HIST = NULL_U32 + b'\x09'
 STATE_HOLDER_ALIAS = NULL_U32 + b'\x0a'
+# Round 4 (protocol 1.15), same undo stream:
+#   asset id + STATE_VAULT_HOLDER + hashX       a vault holder (assets_r4.encode_holder, VV-4/VV-5)
+#   asset id + STATE_VAULT_PROPREC + epoch (BE)  a binding proposal, frozen when the next one starts
+#   STATE_VAULT_PROP_TX + txid                   the vault (asset id) of a binding proposal
+#   asset id of NAME! + STATE_NAME               the current owner-token output of a name and the
+#                                                record status of its transaction (names C-1)
+#   STATE_AV1_PROP + txid                        a phase-1 proposal: height, official, payload
+#   STATE_AV1_LIST + tx number (5, BE)           its txid, in chain order
+#   STATE_AV1_BALLOT + proposal txid + tx number (5, BE)   a ballot transaction of the proposal
+STATE_VAULT_HOLDER = b'\x0b'
+STATE_VAULT_PROPREC = b'\x0c'
+STATE_VAULT_PROP_TX = NULL_U32 + b'\x0d'
+STATE_NAME = b'\x0e'
+STATE_AV1_PROP = NULL_U32 + b'\x0f'
+STATE_AV1_LIST = NULL_U32 + b'\x10'
+STATE_AV1_BALLOT = NULL_U32 + b'\x11'
 
 # Ensure we are not mashing prefixs
 _utxo_db_prefixes = [
@@ -1685,6 +1701,25 @@ class DB:
 
     async def lookup_pruned_history(self, hashX: bytes):
         return await run_in_thread(self.read_pruned_history, hashX)
+
+    def read_state(self, key: bytes):
+        """A raw state key (round 4), or None."""
+        return self.asset_db.get(PREFIX_METADATA + key)
+
+    def iter_state(self, prefix: bytes):
+        """[(key after the prefix, value)] of the state keys under a prefix, in key order."""
+        full = PREFIX_METADATA + prefix
+        return [(k[len(full):], v) for k, v in self.asset_db.iterator(prefix=full)]
+
+    def asset_exists(self, asset_name: bytes) -> bool:
+        asset_id = self.get_id_for_asset(asset_name)
+        return asset_id is not None and self.asset_db.get(PREFIX_METADATA + asset_id) is not None
+
+    async def lookup_state(self, key: bytes):
+        return await run_in_thread(self.read_state, key)
+
+    async def lookup_state_prefix(self, prefix: bytes):
+        return await run_in_thread(self.iter_state, prefix)
 
     async def lookup_asset_state(self, asset_name: bytes, suffix: bytes):
         return await run_in_thread(self.read_asset_state, asset_name, suffix)

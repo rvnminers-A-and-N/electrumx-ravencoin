@@ -238,6 +238,10 @@ class Daemon(object):
         """The node's binding proposal of a vault asset (vault_assets nodes only)."""
         return await self._send_single('getvaultvote', (name, ))
 
+    async def auditvote(self, txid, ballots):
+        """Phase-1 asset voting: the node's count of a proposal (protocol 1.15)."""
+        return await self._send_single('auditvote', (txid, ballots))
+
     async def getrawtransaction(self, hex_hash, verbose=False):
         '''Return the serialized raw transaction with the given hash.'''
         # Cast to int because some coin daemons are old and require it

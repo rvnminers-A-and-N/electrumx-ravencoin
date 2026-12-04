@@ -16,6 +16,7 @@ import ssl
 import time
 import re
 from typing import Iterable, Dict, Optional, TYPE_CHECKING
+from bisect import bisect_right
 from collections import defaultdict
 from functools import partial
 from ipaddress import IPv4Address, IPv6Address
@@ -25,7 +26,7 @@ import pylru
 from aiorpcx import (Event, JSONRPCAutoDetect, JSONRPCConnection,
                      ReplyAndDisconnect, Request, RPCError, RPCSession,
                      handler_invocation, serve_rs, serve_ws, sleep,
-                     NewlineFramer, TaskGroup)
+                     NewlineFramer, TaskGroup, run_in_thread)
 
 import electrumx
 
@@ -33,6 +34,7 @@ from electrumx.lib.merkle import MerkleCache
 from electrumx.lib.text import sessions_lines
 from electrumx.lib import util
 from electrumx.lib import assets_v2 as av2
+from electrumx.lib import assets_r4 as r4
 from electrumx.lib.hash import (sha256, hash_to_hex_str, hex_str_to_hash, HASHX_LEN, Base58Error,
                                 double_sha256)
 
@@ -1032,10 +1034,12 @@ class ElectrumX(SessionBase):
     # 1.13: assets_v2 (token-controlled addresses, P2SH holders, metadata v2 with permanent
     # hashes, burn and remint, mineable assets, vote tokens, vault assets, tolls). Older
     # clients get the replies of 1.11 unchanged.
-    PROTOCOL_MAX = (1, 14)
+    PROTOCOL_MAX = (1, 15)
     PROTOCOL_ASSETS_V2 = (1, 13)
     # 1.14: the coins VT-7 prunes appear in their holder's history (pseudo entries)
     PROTOCOL_VOTE_PRUNE_HISTORY = (1, 14)
+    # 1.15: binding vault proposals from the index, phase-1 asset votes, names
+    PROTOCOL_ROUND4 = (1, 15)
     PROTOCOL_BAD = ((1, 9),)
 
     def __init__(self, *args, **kwargs):
@@ -2197,10 +2201,298 @@ class ElectrumX(SessionBase):
             return None
         out = {'name': name, 'base': name[1:], 'owner_token': name[1:] + '!'}
         out.update(av2.vault_view(av2.decode_vault_state(raw), self.db.state.height))
+        if self.protocol_tuple >= self.PROTOCOL_ROUND4:
+            st = av2.decode_vault_state(raw)
+            out['proposal'] = None
+            if st['proposal']:
+                st = av2.vault_settle(st, self.db.state.height)      # VaultSettledAt(tip)
+                eligible = await run_in_thread(self._vault_eligible, name, st)
+                out['proposal'] = r4.proposal_view(st, eligible, self.db.state.height)
+            return out
         try:
             out['proposal'] = await self.daemon_request('getvaultvote', name)
         except Exception:
             out['proposal'] = None
+        return out
+
+    # ---- protocol 1.15 (round 4)
+
+    def _burn_hashXs(self):
+        v = getattr(self.coin, '_r4_burn_hashXs', None)
+        if v is None:
+            v = [self.coin.hashX_from_script(self.coin.pay_to_address_script(a))
+                 for a in getattr(self.coin, 'BURN_ADDRESSES', ())]
+            self.coin._r4_burn_hashXs = v
+        return v
+
+    def _vault_eligible(self, name, st):
+        from electrumx.server.db import STATE_VAULT_HOLDER
+        asset_id = self.db.get_id_for_asset(name.encode('ascii'))
+        burn = 0
+        for hx in self._burn_hashXs():
+            h = r4.decode_holder(self.db.read_state(asset_id + STATE_VAULT_HOLDER + hx))
+            burn += r4.holder_weight(h, st['epoch'])
+        return r4.eligible_supply(st, burn)
+
+    def _check_vault_name(self, name):
+        check_asset(name)
+        if name[:1] != '^':
+            raise RPCError(BAD_REQUEST, f'{name} is not a vault asset name')
+
+    async def vault_list_proposals(self, name: str):
+        '''blockchain.asset.vault.list_proposals (1.15): every binding proposal of a vault.'''
+        self._check_vault_name(name)
+        from electrumx.server.db import STATE_VAULT, STATE_VAULT_PROPREC
+        self.bump_cost(1.0)
+
+        def read():
+            asset_id = self.db.get_id_for_asset(name.encode('ascii'))
+            if asset_id is None:
+                return None
+            raw = self.db.read_state(asset_id + STATE_VAULT)
+            if raw is None:
+                return None
+            tip = self.db.state.height
+            out = []
+            for _k, v in self.db.iter_state(asset_id + STATE_VAULT_PROPREC):
+                old, eligible = r4.decode_proposal_record(v)
+                view = r4.proposal_view(old, eligible, tip)
+                view['current'] = False
+                out.append(view)
+            st = av2.vault_settle(av2.decode_vault_state(raw), tip)
+            if st['proposal']:
+                view = r4.proposal_view(st, self._vault_eligible(name, st), tip)
+                view['current'] = True
+                out.append(view)
+            return out
+        return await run_in_thread(read)
+
+    async def vault_get_holder(self, name: str, scripthash: str):
+        '''blockchain.asset.vault.get_holder (1.15): a holder entry of a vault (VV-4, VV-5).'''
+        self._check_vault_name(name)
+        hashX = scripthash_to_hashX(scripthash)
+        from electrumx.server.db import STATE_VAULT, STATE_VAULT_HOLDER
+        self.bump_cost(0.2)
+
+        def read():
+            asset_id = self.db.get_id_for_asset(name.encode('ascii'))
+            raw = self.db.read_state(asset_id + STATE_VAULT) if asset_id is not None else None
+            if raw is None:
+                return None
+            st = av2.decode_vault_state(raw)
+            h = r4.decode_holder(self.db.read_state(asset_id + STATE_VAULT_HOLDER + hashX))
+            return {'balance': h['balance'], 'weight': r4.holder_weight(h, st['epoch']),
+                    'snapshot_epoch': h['snap_epoch'], 'snapshot_balance': h['snap_balance'],
+                    'ballot_epoch': h['ballot_epoch'],
+                    'choice': (r4.vault_choice_name(h['choice'])
+                               if h['ballot_epoch'] == st['epoch'] and st['epoch'] else None)}
+        return await run_in_thread(read)
+
+    def _r4_chain(self):
+        return 'evr' if self.coin.NAME.lower().startswith('evr') else 'rvn'
+
+    def _block_hash_at(self, height):
+        off = self.db.header_offset(height)
+        hdr = self.db.headers_file.read(off, self.db.header_offset(height + 1) - off)
+        return self.coin.header_hash(hdr)
+
+    def _phase1_record(self, txid: bytes):
+        from electrumx.server.db import STATE_AV1_PROP
+        raw = self.db.read_state(STATE_AV1_PROP + txid)
+        if raw is None:
+            return None
+        height, official = raw[0] | raw[1] << 8 | raw[2] << 16 | raw[3] << 24, bool(raw[4])
+        p = r4.decode_phase1_proposal(raw[5:], self._r4_chain())
+        return height, official, p
+
+    def _phase1_view(self, txid: bytes, rec):
+        height, official, p = rec
+        return r4.phase1_proposal_view(txid, height, hash_to_hex_str(self._block_hash_at(height)),
+                                       official, p, self.db.state.height)
+
+    def _txid_arg(self, txid):
+        try:
+            b = hex_str_to_hash(txid)
+        except Exception:
+            b = b''
+        if len(b) != 32:
+            raise RPCError(BAD_REQUEST, f'{txid} is not a transaction id')
+        return b
+
+    async def voting_list_proposals(self, asset_name: str = '', from_height: int = 0, to_height=None):
+        '''blockchain.asset.voting.list_proposals (1.15): phase-1 proposals in chain order.'''
+        from electrumx.server.db import STATE_AV1_LIST
+        if not isinstance(asset_name, str):
+            raise RPCError(BAD_REQUEST, 'asset_name must be a string')
+        from_height = non_negative_integer(from_height)
+        tip = self.db.state.height
+        to_height = tip if to_height is None else min(tip, non_negative_integer(to_height))
+        self.bump_cost(2.0)
+
+        def read():
+            out = []
+            for _k, txid in self.db.iter_state(STATE_AV1_LIST):
+                rec = self._phase1_record(txid)
+                if rec is None or not from_height <= rec[0] <= to_height:
+                    continue
+                if asset_name and rec[2]['asset'] != asset_name:
+                    continue
+                out.append(self._phase1_view(txid, rec))
+            return out
+        return await run_in_thread(read)
+
+    async def voting_get_proposal(self, txid: str):
+        '''blockchain.asset.voting.get_proposal (1.15): the node's getvoteproposal object.'''
+        tb = self._txid_arg(txid)
+        self.bump_cost(0.2)
+
+        def read():
+            rec = self._phase1_record(tb)
+            return None if rec is None else self._phase1_view(tb, rec)
+        out = await run_in_thread(read)
+        if out is None:
+            raise RPCError(BAD_REQUEST, 'No such proposal')
+        return out
+
+    async def voting_get_ballots(self, txid: str):
+        '''blockchain.asset.voting.get_ballots (1.15): the chain ballots of a proposal.'''
+        from electrumx.server.db import STATE_AV1_BALLOT
+        tb = self._txid_arg(txid)
+        self.bump_cost(1.0)
+
+        def read():
+            rec = self._phase1_record(tb)
+            if rec is None:
+                return None
+            height, _official, p = rec
+            first = r4.phase1_first_height(height, p)
+            tip = self.db.state.height
+            snap_tag = (self._block_hash_at(p['snapshot'])[:8] if p['snapshot'] <= tip else None)
+            out = []
+            for k, v in self.db.iter_state(STATE_AV1_BALLOT + tb):
+                bh = bisect_right(self.db.tx_counts, int.from_bytes(k[:5], 'big'))
+                choice, tag, holders = r4.decode_phase1_ballot_record(v[32:])
+                if not first <= bh <= p['end']:
+                    status = 'outside-window'
+                elif tag != snap_tag:
+                    status = 'wrong-snapshot'
+                elif not r4.phase1_choice_valid(p, choice):
+                    status = 'bad-choice'
+                elif not holders:
+                    status = 'not-signed'
+                else:
+                    status = ''
+                out.append({'txid': hash_to_hex_str(v[:32]), 'height': bh,
+                            'choice': r4.phase1_choice_json(p, choice), 'snapshot_tag': tag.hex(),
+                            'holders': [self.coin.holder_to_address(t, h) for t, h in holders],
+                            'status': status})
+            return out
+        out = await run_in_thread(read)
+        if out is None:
+            raise RPCError(BAD_REQUEST, 'No such proposal')
+        return out
+
+    async def voting_get_tally(self, txid: str, ballots=None):
+        '''blockchain.asset.voting.get_tally (1.15): the node's auditvote, unchanged.'''
+        self._txid_arg(txid)
+        if ballots is None:
+            ballots = []
+        if not isinstance(ballots, list):
+            raise RPCError(BAD_REQUEST, 'ballots must be a list')
+        self.bump_cost(5.0)
+        return await self.daemon_request('auditvote', txid, ballots)
+
+    async def _name_resolution(self, name):
+        '''ResolveName without a wallet: (resolution dict, record payload or None).'''
+        from electrumx.server.db import STATE_NAME
+        chain = self._r4_chain()
+        suffix = '.' + chain.upper()
+        if not isinstance(name, str):
+            raise RPCError(BAD_REQUEST, 'name must be a string')
+        try:
+            canonical = r4.parse_name(name, suffix, chain)
+        except r4.NameError_ as e:
+            raise RPCError(BAD_REQUEST, str(e)) from None
+        owner = canonical + '!'
+        self.bump_cost(1.0)
+
+        def read():
+            cands, trunc = r4.confusable_candidates(canonical, suffix)
+            found = sorted({c for c in cands if self.db.asset_exists(c.encode('ascii'))})
+            if not self.db.asset_exists(canonical.encode('ascii')):
+                return None, found, trunc
+            owner_id = self.db.get_id_for_asset(owner.encode('ascii'))
+            st = self.db.read_state(owner_id + STATE_NAME) if owner_id is not None else None
+            return st, found, trunc
+        st, found, trunc = await run_in_thread(read)
+        if st is None:
+            msg = f'Name not registered: {canonical}'
+            if found:
+                msg += f' (registered names that look alike: {", ".join(found)})'
+            raise RPCError(BAD_REQUEST, msg)
+        meta = await self.db.lookup_asset_meta(canonical.encode('ascii'))
+        ns = r4.decode_name_state(st)
+        to_addr = lambda k, h: self.coin.holder_to_address(k + 1, h)
+        holder = self.coin.holder_to_address(ns['holder_type'], ns['h160']) or ''
+        tip = self.db.state.height
+        out = {'name': canonical, 'owner_token': owner, 'address': holder, 'source': 'owner',
+               'holder': holder,
+               'owner_outpoint': f"{hash_to_hex_str(ns['tx_hash'])}:{ns['idx']}",
+               'owner_height': ns['height'], 'confirmations': tip - ns['height'] + 1}
+        spends = set()
+        hashX = self.coin.hashX_from_script(av2.base_script(ns['holder_type'], ns['h160'])) \
+            if ns['holder_type'] else None
+        if hashX is not None:
+            spends = await self.mempool.potential_spends(hashX)
+        out['pending_move'] = (ns['tx_hash'], ns['idx']) in spends
+        record = None
+        if ns['status'] == r4.RS_VALID:
+            record, _err = r4.decode_record(ns['payload'], to_addr)
+        out['record_status'] = r4.RECORD_STATUS[ns['status']]
+        if ns['detail']:
+            out['record_detail'] = ns['detail']
+        if record is not None:
+            out['record'] = record
+            if 'address' in record:
+                out['address'] = record['address']
+                out['source'] = 'record'
+        out['reissuable'] = bool(meta.get('reissuable'))
+        if meta.get('has_ipfs'):
+            out['ipfs_hash'] = meta.get('ipfs')
+        out['confusable_with'] = found
+        if trunc:
+            out['confusables_truncated'] = True
+        warnings = []
+        if ns['status'] == r4.RS_NOT_SELF:
+            warnings.append('A record came with the owner token from another address; it is ignored.')
+        if ns['status'] in (r4.RS_AMBIGUOUS, r4.RS_BAD):
+            warnings.append(f"The record is ignored: {ns['detail']}.")
+        if out['confirmations'] < r4.RECENT_MOVE_BLOCKS:
+            warnings.append(f"The owner token moved {out['confirmations']} block(s) ago: a recent sale "
+                            'or a reorganisation can change where this name points.')
+        if out['pending_move']:
+            warnings.append('An unconfirmed transaction moves the owner token: the name may point elsewhere soon.')
+        if ns['holder_type'] in (av2.HOLDER_S, av2.HOLDER_A):
+            warnings.append('The owner token is held by a script or token-controlled address; check who controls it.')
+        if found:
+            warnings.append(f'Registered names that look alike: {", ".join(found)}. Check every character.')
+        out['warnings'] = warnings
+        return out
+
+    async def name_resolve(self, name):
+        '''blockchain.name.resolve (1.15): the node's resolvename without wallet fields.'''
+        return await self._name_resolution(name)
+
+    async def name_get_record(self, name):
+        '''blockchain.name.get_record (1.15): the node's getnamerecord.'''
+        res = await self._name_resolution(name)
+        out = {'name': res['name'], 'record_status': res['record_status']}
+        if 'record_detail' in res:
+            out['record_detail'] = res['record_detail']
+        out['record_txid'] = res['owner_outpoint'].split(':')[0]
+        if 'record' in res:
+            out['record'] = res['record']
+        out['holder'] = res['holder']
         return out
 
     async def mineable_get_info(self, name: str):
@@ -2444,6 +2736,17 @@ class ElectrumX(SessionBase):
                 'blockchain.asset.vote.get_info': self.vote_get_info,
                 'blockchain.asset.vault.get_info': self.vault_get_info,
                 'blockchain.assetauth.address': self.assetauth_address,
+            })
+        if ptuple >= self.PROTOCOL_ROUND4:
+            handlers.update({
+                'blockchain.asset.vault.list_proposals': self.vault_list_proposals,
+                'blockchain.asset.vault.get_holder': self.vault_get_holder,
+                'blockchain.asset.voting.list_proposals': self.voting_list_proposals,
+                'blockchain.asset.voting.get_proposal': self.voting_get_proposal,
+                'blockchain.asset.voting.get_ballots': self.voting_get_ballots,
+                'blockchain.asset.voting.get_tally': self.voting_get_tally,
+                'blockchain.name.resolve': self.name_resolve,
+                'blockchain.name.get_record': self.name_get_record,
             })
 
         self.request_handlers = handlers

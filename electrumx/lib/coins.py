@@ -76,6 +76,7 @@ class Coin:
     # burn-mint address (assets_v2 section 10); None where the coin has none.
     ASSET_MARKER = b'rvn'
     BURN_MINT_ADDRESS = None
+    BURN_ADDRESSES = ()
     RPC_PORT = 8332
     GENESIS_HASH = ('000000000019d6689c085ae165831e93'
                     '4ff763ae46a2a6c172b3f1b60a8ce26f')
@@ -258,6 +259,21 @@ class Ravencoin(Coin):
     P2SH_VERBYTES = [bytes.fromhex("7A")]
     P2AH_VERBYTE = bytes([40])
     BURN_MINT_ADDRESS = 'RXBurnMintXXXXXXXXXXXXXXXXXXYqLr8T'
+    # Burn addresses (the vault spec's eligible supply leaves their snapshot weights out, VV-6).
+    BURN_ADDRESSES = (
+        'RXissueAssetXXXXXXXXXXXXXXXXXhhZGt',
+        'RXReissueAssetXXXXXXXXXXXXXXVEFAWu',
+        'RXissueSubAssetXXXXXXXXXXXXXWcwhwL',
+        'RXissueUniqueAssetXXXXXXXXXXWEAe58',
+        'RXissueMsgChanneLAssetXXXXXXSjHvAY',
+        'RXissueQuaLifierXXXXXXXXXXXXUgEDbC',
+        'RXissueSubQuaLifierXXXXXXXXXVTzvv5',
+        'RXissueRestrictedXXXXXXXXXXXXzJZ1q',
+        'RXaddTagBurnXXXXXXXXXXXXXXXXZQm5ya',
+        'RXissueMineabLeAssetXXXXXXXXaxx3ut',
+        'RXBurnXXXXXXXXXXXXXXXXXXXXXXWUo9FV',
+        'RXBurnMintXXXXXXXXXXXXXXXXXXYqLr8T',
+    )
     GENESIS_HASH = ('0000006b444bc2f2ffe627be9d9e7e7a'
                     '0730000870ef6eb6da46c8eae389df90')
     DEFAULT_MAX_SEND = 10_000_000
@@ -309,6 +325,21 @@ class RavencoinTestnet(Ravencoin):
     P2SH_VERBYTES = [bytes.fromhex("C4")]
     P2AH_VERBYTE = bytes([43])
     BURN_MINT_ADDRESS = 'n1BurnMintXXXXXXXXXXXXXXXXXXbVTQiY'
+    # Burn addresses (the vault spec's eligible supply leaves their snapshot weights out, VV-6).
+    BURN_ADDRESSES = (
+        'n1issueAssetXXXXXXXXXXXXXXXXWdnemQ',
+        'n1ReissueAssetXXXXXXXXXXXXXXWG9NLd',
+        'n1issueSubAssetXXXXXXXXXXXXXbNiH6v',
+        'n1issueUniqueAssetXXXXXXXXXXS4695i',
+        'n1issueMsgChanneLAssetXXXXXXT2PBdD',
+        'n1issueQuaLifierXXXXXXXXXXXXUysLTj',
+        'n1issueSubQuaLifierXXXXXXXXXYffPLh',
+        'n1issueRestrictedXXXXXXXXXXXXZVT9V',
+        'n1addTagBurnXXXXXXXXXXXXXXXXX5oLMH',
+        'n1issueMineabLeAssetXXXXXXXXYecPzM',
+        'n1BurnXXXXXXXXXXXXXXXXXXXXXXU1qejP',
+        'n1BurnMintXXXXXXXXXXXXXXXXXXbVTQiY',
+    )
     WIF_BYTE = bytes.fromhex("EF")
     GENESIS_HASH = ('000000ecfc5e6324a079542221d00e10'
                     '362bdc894d56500c414060eea8a3ad5a')

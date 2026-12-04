@@ -48,7 +48,10 @@ from electrumx.server.db import (
 from electrumx.server.db import V2_SUFFIX, V2_UNDO_MARK
 from electrumx.server.db import (STATE_UNDO_MARK, STATE_VOTE_COIN, STATE_VOTE_RIGHT, STATE_VOTE,
                                  STATE_VAULT, STATE_VOTE_LIST, STATE_PRUNED_AT, STATE_PRUNED_HIST,
-                                 STATE_HOLDER_ALIAS)
+                                 STATE_HOLDER_ALIAS, STATE_VAULT_HOLDER, STATE_VAULT_PROPREC,
+                                 STATE_VAULT_PROP_TX, STATE_NAME, STATE_AV1_PROP, STATE_AV1_LIST,
+                                 STATE_AV1_BALLOT)
+from electrumx.lib import assets_r4 as r4
 from electrumx.server.env import Env
 from electrumx.server.daemon import Daemon
 
@@ -990,12 +993,17 @@ class BlockProcessor:
 
         names_by_id = {}
 
+        new_ids_rev = [0, {}]     # (size of new_asset_ids when built, id -> name)
+
         def name_of(asset_id):
             name = names_by_id.get(asset_id)
             if name is None:
                 name = self.db.get_asset_for_id(asset_id)
                 if name is None:
-                    name = next((k for k, v in self.new_asset_ids.items() if v == asset_id), None)
+                    if new_ids_rev[0] != len(self.new_asset_ids):
+                        new_ids_rev[1] = {v: k for k, v in self.new_asset_ids.items()}
+                        new_ids_rev[0] = len(self.new_asset_ids)
+                    name = new_ids_rev[1].get(asset_id)
                 names_by_id[asset_id] = name
             return name
 
@@ -1248,6 +1256,237 @@ class BlockProcessor:
         to_le_uint64 = pack_le_uint64
         utxo_count_delta = 0
 
+
+        # ---- round 4 (protocol 1.15): vault holders, binding proposals and ballots (vault spec
+        # section 9), names (owner-token outputs and their records), phase-1 asset votes.
+        r4_chain = 'evr' if self.coin.NAME.lower().startswith('evr') else 'rvn'
+        r4_suffix = '.' + r4_chain.upper()
+        vault_active = self.is_active('vault_assets', height)
+        tx_asset_outs = []          # (output index, utxo value) of the transaction's asset outputs
+        _put_utxo_raw = put_utxo
+
+        def put_utxo(key, value):
+            _put_utxo_raw(key, value)
+            if value[-4:] != NULL_U32:
+                tx_asset_outs.append((int.from_bytes(key[32:36], 'little'), value))
+
+        def block_hash_at(h):
+            fs = self.db.fs_height
+            if h <= fs:
+                off = self.db.header_offset(h)
+                hdr = self.db.headers_file.read(off, self.db.header_offset(h + 1) - off)
+            else:
+                hdr = self.headers[h - fs - 1]
+            return self.coin.header_hash(hdr)
+
+        def burn_hashXs():
+            v = getattr(self, '_r4_burn_hashXs', None)
+            if v is None:
+                v = [script_hashX(self.coin.pay_to_address_script(a))
+                     for a in getattr(self.coin, 'BURN_ADDRESSES', ())]
+                self._r4_burn_hashXs = v
+            return v
+
+        def vault_holder(asset_id, hashX):
+            return r4.decode_holder(self.get_state_key(asset_id + STATE_VAULT_HOLDER + hashX))
+
+        def put_vault_holder(asset_id, hashX, h):
+            put_state(asset_id + STATE_VAULT_HOLDER + hashX,
+                      None if r4.holder_is_empty(h) else r4.encode_holder(h))
+
+        def vault_eligible(asset_id, st):
+            burn = sum(r4.holder_weight(vault_holder(asset_id, hx), st['epoch']) for hx in burn_hashXs())
+            return r4.eligible_supply(st, burn)
+
+        def signed_by_holder(entry, tx, i):
+            """InputSignedByHolder: a token-controlled input of a v2 coin counts as authorised;
+            otherwise push-only with at least one signature, all of them ALL."""
+            hashX, _aid, _amt, coin_numb = entry
+            txin = tx.inputs[i]
+            wit = tx.witness[i] if tx.witness else ()
+            h = r4.assetauth_spend_hash(bytes(txin.script))
+            if h is not None and script_hashX(av2.base_script(av2.HOLDER_A, h)) == hashX \
+                    and self.is_active('assets_v2', coin_height(coin_numb)):
+                return True
+            return r4.signed_all(bytes(txin.script), wit)
+
+        def r4_vault(tx, tx_hash, tx_spent):
+            ins, outs = [], []
+            for entry in tx_spent:
+                hashX, aid, amount, _n = entry
+                if aid is not None:
+                    nm = name_of(aid)
+                    if nm and nm[:1] == b'^':
+                        ins.append((aid, hashX, amount))
+            for idx_, value in tx_asset_outs:
+                aid = value[-4:]
+                nm = name_of(aid)
+                if nm and nm[:1] == b'^':
+                    outs.append((aid, value[:HASHX_LEN], unpack_le_uint64(value[-12:-4])[0]))
+            # (2) Holder balances (VV-4): inputs, then outputs
+            for aid, hashX, delta in [(a, h, -v) for a, h, v in ins] + outs:
+                raw = self.get_state_key(aid + STATE_VAULT)
+                if raw is None:
+                    continue
+                st = av2.decode_vault_state(raw)
+                put_vault_holder(aid, hashX, r4.change_holder(st, vault_holder(aid, hashX), delta, height))
+            # (3) Binding proposal (VV-1) and (4) ballot (VV-5): the first AV output of each type
+            prop_out = ballot_out = None
+            for txout in tx.outputs:
+                # VaultProcessTx: OP_RETURN + one minimal push starting AV 01 (no size cap here)
+                d = av2.op_return_payload(bytes(txout.pk_script)) if len(bytes(txout.pk_script)) >= 4 else None
+                if d is None or len(d) < 4 or d[:2] != r4.AV_MAGIC or d[2] != 1:
+                    continue
+                if d[3] == 1 and prop_out is None:
+                    prop_out = d
+                elif d[3] == 2 and ballot_out is None:
+                    ballot_out = d
+            if prop_out is not None:
+                p = r4.decode_av_proposal(prop_out)
+                if p is not None and p['name'][:1] == b'^':
+                    try:
+                        aid = self.db.get_id_for_asset(p['name']) or self.new_asset_ids.get(p['name'])
+                    except Exception:
+                        aid = None
+                    raw = self.get_state_key(aid + STATE_VAULT) if aid else None
+                    if raw is not None:
+                        st = av2.decode_vault_state(raw)
+                        token = p['name'][1:] + b'!'
+                        official = False
+                        for i, entry in enumerate(tx_spent):
+                            if entry[1] is not None and entry[2] == r4.OWNER_AMOUNT \
+                                    and name_of(entry[1]) == token and signed_by_holder(entry, tx, i):
+                                official = True
+                                break
+                        if r4.proposal_binding(st, p, height, official):
+                            if st['proposal']:
+                                put_state(aid + STATE_VAULT_PROPREC + st['epoch'].to_bytes(4, 'big'),
+                                          r4.encode_proposal_record(st, vault_eligible(aid, st)))
+                            st['epoch'] += 1
+                            st.update(proposal=tx_hash, prop_height=height, snap_height=p['snapshot'],
+                                      end_height=p['end'], quorum=p['quorum'],
+                                      threshold=p['threshold'], action_hash=p['doc_hash'],
+                                      yes=0, no=0, abstain=0, executed=False)
+                            put_state(aid + STATE_VAULT, av2.encode_vault_state(st))
+                            put_state(STATE_VAULT_PROP_TX + tx_hash, aid)
+                            add_asset_touched(p['name'].decode('ascii'))
+            if ballot_out is not None:
+                b = r4.decode_av_ballot(ballot_out)
+                aid = self.get_state_key(STATE_VAULT_PROP_TX + b[0]) if b else None
+                raw = self.get_state_key(aid + STATE_VAULT) if aid else None
+                if raw is not None:
+                    st = av2.decode_vault_state(raw)
+                    pid, tag, choice = b
+                    if st['proposal'] == pid and st['snap_height'] + r4.VAULT_VOTE_DELAY <= height <= st['end_height'] \
+                            and choice in (0, 1, r4.CHOICE_ABSTAIN) \
+                            and block_hash_at(st['snap_height'])[:8] == tag:
+                        done = set()
+                        for i, entry in enumerate(tx_spent):
+                            hashX = entry[0]
+                            if hashX in done or not signed_by_holder(entry, tx, i):
+                                continue
+                            done.add(hashX)
+                            h = vault_holder(aid, hashX)
+                            w = r4.holder_weight(h, st['epoch'])
+                            if w <= 0:
+                                continue
+                            key = {0: 'yes', 1: 'no'}
+                            if h['ballot_epoch'] == st['epoch']:
+                                st[key.get(h['choice'], 'abstain')] -= w
+                            st[key.get(choice, 'abstain')] += w
+                            h['ballot_epoch'] = st['epoch']
+                            h['choice'] = choice
+                            put_vault_holder(aid, hashX, h)
+                        put_state(aid + STATE_VAULT, av2.encode_vault_state(st))
+                        name_b = name_of(aid)
+                        if name_b:
+                            add_asset_touched(name_b.decode('ascii'))
+
+        def asset_letter(script):
+            """The letter of an asset output (t, o, q, r, Q, R) or None."""
+            for base in (25, 23, 34):
+                if len(script) > base + 5 and script[base] == av2.OP_ASSET:
+                    try:
+                        data, _n, _m = av2._push_data(script, base + 1)
+                    except av2.AssetV2Error:
+                        continue
+                    return data[3:4] if len(data) >= 4 else None
+            return None
+
+        def r4_names(tx, tx_hash, tx_spent, is_coinbase):
+            owners = []
+            for idx_, value in tx_asset_outs:
+                nm = name_of(value[-4:])
+                if nm and nm[-1:] == b'!' and r4.is_name_owner_token(nm.decode('ascii', 'replace'), r4_suffix, r4_chain):
+                    owners.append((idx_, value, nm))
+            if not owners:
+                return
+            n_records, payload = 0, None
+            for txout in tx.outputs:
+                d = r4.record_payload(bytes(txout.pk_script))
+                if d is not None:
+                    n_records += 1
+                    payload = d
+            n_name_owners = sum(1 for idx_, _v, _n in owners if asset_letter(bytes(tx.outputs[idx_].pk_script)) != b'o')
+            for idx_, value, nm in owners:
+                hashX = value[:HASHX_LEN]
+                spent_owner = from_same = False
+                for entry in tx_spent:
+                    if entry[1] is not None and name_of(entry[1]) == nm:
+                        spent_owner = True
+                        if entry[0] == hashX:
+                            from_same = True
+                status, detail, _rec = r4.record_from_tx(
+                    n_records, payload, n_name_owners, is_coinbase, spent_owner, from_same,
+                    lambda k, h: '')
+                ho = av2.holder_of_script(bytes(tx.outputs[idx_].pk_script)) or (0, b'\0' * 20)
+                put_state(value[-4:] + STATE_NAME,
+                          r4.encode_name_state(tx_hash, idx_, height, ho[0], ho[1], status, detail,
+                                               payload if status == r4.RS_VALID else b''))
+
+        def r4_phase1(tx, tx_hash, tx_spent, tx_numb_be):
+            prop_done = False
+            seen_ballots = set()
+            for txout in tx.outputs:
+                d = r4.vote_payload(bytes(txout.pk_script))
+                if d is None:
+                    continue
+                if not prop_done:
+                    p = r4.decode_phase1_proposal(d, r4_chain)
+                    if p is not None:
+                        prop_done = True
+                        token = r4.owner_token_of_vote_asset(p['asset'])
+                        official = False
+                        if token:
+                            tb = token.encode()
+                            for i, entry in enumerate(tx_spent):
+                                if entry[1] is not None and name_of(entry[1]) == tb and \
+                                        r4.signed_all(bytes(tx.inputs[i].script), tx.witness[i] if tx.witness else ()):
+                                    official = True
+                                    break
+                        put_state(STATE_AV1_PROP + tx_hash, r4.encode_phase1_proposal(p, d, height, official))
+                        put_state(STATE_AV1_LIST + tx_numb_be, tx_hash)
+                        continue
+                b = r4.decode_phase1_ballot(d)
+                if b is None or b[0] in seen_ballots:
+                    continue
+                seen_ballots.add(b[0])
+                if self.get_state_key(STATE_AV1_PROP + b[0]) is None:
+                    continue
+                holders = set()
+                for i, entry in enumerate(tx_spent):
+                    txin = tx.inputs[i]
+                    if not r4.signed_all(bytes(txin.script), tx.witness[i] if tx.witness else ()):
+                        continue
+                    for ht, h160, script in r4.holder_candidates(bytes(txin.script)):
+                        if script_hashX(script) != entry[0]:
+                            continue
+                        if ht == av2.HOLDER_S and r4_chain == 'rvn' and entry[1] is not None:
+                            continue        # no S holder of an asset coin before P2SH assets (RVN)
+                        holders.add((ht, h160))
+                put_state(STATE_AV1_BALLOT + b[0] + tx_numb_be,
+                          tx_hash + r4.encode_phase1_ballot(b[2], b[1], sorted(holders)))
+
         with block as block:
             if self.coin.header_prevhash(block.header) != self.state.tip:
                 self.reorg_count = -1
@@ -1267,6 +1506,8 @@ class BlockProcessor:
                 is_coinbase = False
                 asset_in_sums = defaultdict(int)
                 asset_out_sums = defaultdict(int)
+                tx_spent = []
+                tx_asset_outs.clear()
                 # Spend the inputs
                 for txin in tx.inputs:
                     if txin.is_generation():  # Don't spend block rewards
@@ -1283,6 +1524,9 @@ class BlockProcessor:
                     inputHashXs[hashX].add(asset_id)
                     if asset_id != NULL_U32:
                         asset_in_sums[asset_id] += unpack_le_uint64(cache_value[-12:-4])[0]
+                    tx_spent.append((hashX, asset_id if asset_id != NULL_U32 else None,
+                                     unpack_le_uint64(cache_value[-12:-4])[0],
+                                     cache_value[HASHX_LEN:HASHX_LEN + 5]))
 
                 # Registrations first: the units they create may be outputs of the same transaction.
                 for idx, txout in enumerate(tx.outputs):
@@ -1783,6 +2027,14 @@ class BlockProcessor:
 
                         add_association_touched(f'#{qualifier}')
 
+
+                if not is_coinbase:
+                    if vault_active:
+                        r4_vault(tx, tx_hash, tx_spent)
+                    r4_names(tx, tx_hash, tx_spent, is_coinbase)
+                    r4_phase1(tx, tx_hash, tx_spent, tx_num.to_bytes(5, 'big'))
+                elif tx_asset_outs:
+                    r4_names(tx, tx_hash, tx_spent, is_coinbase)
 
                 # Mineable claims (coinbase), vote token claims and vault operations create
                 # (or melt) units without an issue output: their supply is outputs - inputs.

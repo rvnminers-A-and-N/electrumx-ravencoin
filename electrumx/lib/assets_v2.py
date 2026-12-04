@@ -810,41 +810,68 @@ def vault_face_up(u: int, fund: int, circulating: int) -> int:
     return muldiv(u, fund, circulating, True)
 
 
+VAULT_PROPOSAL_FIELDS = {
+    # The binding proposal and the snapshot of C (vault spec 9.2, 9.3, section 10).
+    'epoch': 0, 'proposal': b'', 'prop_height': 0, 'snap_height': 0, 'end_height': 0,
+    'quorum': 0, 'threshold': 0, 'action_hash': b'', 'yes': 0, 'no': 0, 'abstain': 0,
+    'executed': False, 'snap_epoch': 0, 'snap_c': 0,
+}
+
+
 def new_vault_state(mint: dict, height: int) -> dict:
-    return {'flags': mint['flags'] & 0x1f, 'units': mint['units'], 'total': mint['amount'], 'melted': 0,
-            'fund': mint['fund'], 'reserve': mint['reserve'], 'period': mint['period'],
-            'rate': mint['rate'], 'fixed': mint['fixed'], 'interest_script': mint['interest_script'],
-            'start': height, 'settled': 0, 'quorum_min': mint['quorum_min'],
-            'threshold_min': mint['threshold_min'], 'mint_height': height, 'last_op': 'mint',
-            'last_op_height': height}
+    st = {'flags': mint['flags'] & 0x1f, 'units': mint['units'], 'total': mint['amount'], 'melted': 0,
+          'fund': mint['fund'], 'reserve': mint['reserve'], 'period': mint['period'],
+          'rate': mint['rate'], 'fixed': mint['fixed'], 'interest_script': mint['interest_script'],
+          'start': height, 'settled': 0, 'quorum_min': mint['quorum_min'],
+          'threshold_min': mint['threshold_min'], 'mint_height': height, 'last_op': 'mint',
+          'last_op_height': height}
+    st.update(VAULT_PROPOSAL_FIELDS)
+    return st
 
 
 _VAULT_OPS_CODE = {v: k for k, v in VAULT_OPS.items()}
+_VAULT_HEAD = '<qqqqIiqIIHHII'
+_VAULT_PROP = '<IIIIHHqqqBIq'
 
 
 def encode_vault_state(st: dict) -> bytes:
-    return (bytes([1, st['flags'], st['units'], _VAULT_OPS_CODE.get(st['last_op'], 0)])
-            + struct.pack('<qqqqIiqIIHHII', st['total'], st['melted'], st['fund'], st['reserve'],
+    """Format 2: format 1 followed by the proposal fields (round 4)."""
+    return (bytes([2, st['flags'], st['units'], _VAULT_OPS_CODE.get(st['last_op'], 0)])
+            + struct.pack(_VAULT_HEAD, st['total'], st['melted'], st['fund'], st['reserve'],
                           st['period'], st['rate'], st['fixed'], st['start'], st['settled'],
                           st['quorum_min'], st['threshold_min'], st['mint_height'],
                           st['last_op_height'])
-            + _vb(st['interest_script']))
+            + _vb(st['interest_script'])
+            + _vb(st['proposal']) + _vb(st['action_hash'])
+            + struct.pack(_VAULT_PROP, st['epoch'], st['prop_height'], st['snap_height'],
+                          st['end_height'], st['quorum'], st['threshold'], st['yes'], st['no'],
+                          st['abstain'], int(st['executed']), st['snap_epoch'], st['snap_c']))
 
 
 def decode_vault_state(b: bytes) -> dict:
     rd = _Reader(b)
-    if rd.u8() != 1:
+    fmt = rd.u8()
+    if fmt not in (1, 2):
         raise AssetV2Error('vault state format')
     flags, units, last_op = rd.u8(), rd.u8(), rd.u8()
     (total, melted, fund, reserve, period, rate, fixed, start, settled, qmin, tmin, mint_h,
-     last_h) = struct.unpack('<qqqqIiqIIHHII', rd.take(struct.calcsize('<qqqqIiqIIHHII')))
+     last_h) = struct.unpack(_VAULT_HEAD, rd.take(struct.calcsize(_VAULT_HEAD)))
     script = _rvb(rd)
+    st = {'flags': flags, 'units': units, 'total': total, 'melted': melted, 'fund': fund,
+          'reserve': reserve, 'period': period, 'rate': rate, 'fixed': fixed,
+          'interest_script': script, 'start': start, 'settled': settled, 'quorum_min': qmin,
+          'threshold_min': tmin, 'mint_height': mint_h, 'last_op': VAULT_OPS.get(last_op, ''),
+          'last_op_height': last_h}
+    st.update(VAULT_PROPOSAL_FIELDS)
+    if fmt == 2:
+        st['proposal'] = _rvb(rd)
+        st['action_hash'] = _rvb(rd)
+        (st['epoch'], st['prop_height'], st['snap_height'], st['end_height'], st['quorum'],
+         st['threshold'], st['yes'], st['no'], st['abstain'], executed, st['snap_epoch'],
+         st['snap_c']) = struct.unpack(_VAULT_PROP, rd.take(struct.calcsize(_VAULT_PROP)))
+        st['executed'] = bool(executed)
     rd.end()
-    return {'flags': flags, 'units': units, 'total': total, 'melted': melted, 'fund': fund,
-            'reserve': reserve, 'period': period, 'rate': rate, 'fixed': fixed,
-            'interest_script': script, 'start': start, 'settled': settled, 'quorum_min': qmin,
-            'threshold_min': tmin, 'mint_height': mint_h, 'last_op': VAULT_OPS.get(last_op, ''),
-            'last_op_height': last_h}
+    return st
 
 
 def vault_circulating(st: dict) -> int:
@@ -886,6 +913,10 @@ def vault_apply(st: dict, op: dict, height: int) -> dict:
     settled to the block's height (VI-1).'''
     st = vault_settle(st, height)
     kind = op['op']
+    if kind in (3, 4, 5) or (kind == 8 and op['action'] in (1, 2)):
+        vault_before_circulating_change(st, height)
+    if kind == 8:
+        st['executed'] = True
     if kind == 2:                                   # TOPUP
         st['fund'] += op['deposit']
     elif kind == 3:                                 # MELT
@@ -919,6 +950,13 @@ def vault_apply(st: dict, op: dict, height: int) -> dict:
     st['last_op'] = VAULT_OPS.get(kind, '')
     st['last_op_height'] = height
     return st
+
+
+def vault_before_circulating_change(st: dict, height: int):
+    """CVaultState::BeforeCirculatingChange: keep C as it was after block S (VV-4)."""
+    if st['proposal'] and height > st['snap_height'] and st['snap_epoch'] != st['epoch']:
+        st['snap_epoch'] = st['epoch']
+        st['snap_c'] = vault_circulating(st)
 
 
 def vault_view(st: dict, height: int) -> dict:
