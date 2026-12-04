@@ -72,6 +72,13 @@ PREFIX_ASSOCIATION_HISTORY = b'q'
 PREFIX_ASSOCIATION_CURRENT_UNDO = b'R'
 PREFIX_ASSOCIATION_HISTORY_UNDO = b'r'
 
+# The version 2 part of an asset record (assets_v2: flags, metadata and permanent hashes,
+# burn counters, tolls, mineable / vote token / vault parameters) is stored next to the
+# legacy record, under PREFIX_METADATA + asset id + V2_SUFFIX. Its undo entries share the
+# metadata undo stream: asset id, V2_UNDO_MARK, 2-byte length, prior record (empty: none).
+V2_SUFFIX = b'\x02'
+V2_UNDO_MARK = 0xfe
+
 # Ensure we are not mashing prefixs
 _utxo_db_prefixes = [
     PREFIX_UTXO_HISTORY,
@@ -1252,8 +1259,8 @@ class DB:
             flag = db_ret[4]
 
             ret_val = {}
-            tx_pos, = unpack_le_uint32(current_lookup_key[:4])
-            tx_num, = unpack_le_uint64(current_lookup_key[4:9] + bytes(3))
+            tx_pos, = unpack_le_uint32(latest_tag_id[:4])
+            tx_num, = unpack_le_uint64(latest_tag_id[4:9] + bytes(3))
             tx_hash, height = self.fs_tx_hash(tx_num)
             flag = db_ret[-1]
             ret_val['flag'] = True if flag != 0 else False
@@ -1607,6 +1614,18 @@ class DB:
         
         return await run_in_thread(read_asset_meta_history)
 
+
+    def read_asset_v2(self, asset_name: bytes):
+        '''The version 2 part of an asset record (assets_v2), decoded, or None.'''
+        from electrumx.lib.assets_v2 import decode_record
+        asset_id = self.get_id_for_asset(asset_name)
+        if asset_id is None:
+            return None
+        b = self.asset_db.get(PREFIX_METADATA + asset_id + V2_SUFFIX)
+        return decode_record(b) if b else None
+
+    async def lookup_asset_v2(self, asset_name: bytes):
+        return await run_in_thread(self.read_asset_v2, asset_name)
 
     async def lookup_asset_meta(self, asset_name: bytes):
         def read_assets_meta():

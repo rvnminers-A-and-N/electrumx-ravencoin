@@ -32,6 +32,7 @@ import electrumx
 from electrumx.lib.merkle import MerkleCache
 from electrumx.lib.text import sessions_lines
 from electrumx.lib import util
+from electrumx.lib import assets_v2 as av2
 from electrumx.lib.hash import (sha256, hash_to_hex_str, hex_str_to_hash, HASHX_LEN, Base58Error,
                                 double_sha256)
 
@@ -1012,11 +1013,13 @@ def check_asset(name):
             BAD_REQUEST, f'asset name greater than 32 characters'
         ) from None
 
-def check_h160(h160):
+def check_h160(h160, allow_typed=False):
     if not isinstance(h160, str):
         raise RPCError(
             BAD_REQUEST, f'the h160 must be a string'
         ) from None
+    if allow_typed and len(h160) == 42 and h160[:2] in ('02', '03'):
+        return
     if len(h160) != 40:
         raise RPCError(
             BAD_REQUEST, f'h160 not 20 bytes'
@@ -1026,7 +1029,11 @@ class ElectrumX(SessionBase):
     '''A TCP server that handles incoming Electrum connections.'''
 
     PROTOCOL_MIN = (1, 4)
-    PROTOCOL_MAX = (1, 11)
+    # 1.13: assets_v2 (token-controlled addresses, P2SH holders, metadata v2 with permanent
+    # hashes, burn and remint, mineable assets, vote tokens, vault assets, tolls). Older
+    # clients get the replies of 1.11 unchanged.
+    PROTOCOL_MAX = (1, 13)
+    PROTOCOL_ASSETS_V2 = (1, 13)
     PROTOCOL_BAD = ((1, 9),)
 
     def __init__(self, *args, **kwargs):
@@ -1071,6 +1078,12 @@ class ElectrumX(SessionBase):
             'protocol_bad': [util.version_string(ver) for ver in cls.PROTOCOL_BAD],
             'genesis_hash': env.coin.GENESIS_HASH,
             'hash_function': 'sha256',
+            'assets_v2': {
+                'protocol': util.version_string(cls.PROTOCOL_ASSETS_V2),
+                'assetauth_address_version': (env.coin.P2AH_VERBYTE[0]
+                                              if env.coin.P2AH_VERBYTE is not None else None),
+                'burn_mint_address': env.coin.BURN_MINT_ADDRESS,
+            },
             'services': [str(service) for service in env.report_services],
         }
 
@@ -1982,7 +1995,160 @@ class ElectrumX(SessionBase):
             mem_res = await self.mempool.get_qualifier_tags(asset)
             for h160_h, d in mem_res.items():
                 res[h160_h] = d
+        return self.holders_for_protocol(res)
+
+    def holders_for_protocol(self, res: dict) -> dict:
+        '''Typed holders (P2SH 02.., P2AH 03..) are keyed by 21 bytes. Clients before 1.13
+        see only key-hash holders, as before; 1.13 clients get the holder type and address.'''
+        if self.protocol_tuple < self.PROTOCOL_ASSETS_V2:
+            return {k: v for k, v in res.items() if len(k) == 40}
+        out = {}
+        for k, v in res.items():
+            v = dict(v)
+            raw = bytes.fromhex(k)
+            holder_type, h160 = (1, raw) if len(raw) == 20 else (raw[0], raw[1:])
+            v['holder_type'] = av2.HOLDER_NAMES.get(holder_type, 'unknown')
+            v['address'] = self.coin.holder_to_address(holder_type, h160)
+            out[k] = v
+        return out
+
+    def holder_key_from_address(self, address: str) -> bytes:
+        try:
+            holder = self.coin.address_to_holder(address)
+        except Exception:
+            holder = None
+        if holder is None:
+            raise RPCError(BAD_REQUEST, f'{address} is not a P2PKH, P2SH or token-controlled address')
+        holder_type, h160 = holder
+        return h160 if holder_type == av2.HOLDER_K else bytes([holder_type]) + h160
+
+    # ---- protocol 1.13 (assets_v2)
+
+    async def tags_for_address(self, address: str, include_mempool=True):
+        '''Qualifier tags and restricted-asset freezes of any holder, by address.'''
+        key = self.holder_key_from_address(address)
+        res = await self.db.qualifications_for_h160(key)
+        self.bump_cost(1.0 + len(res) / 10)
+        if include_mempool and len(key) == 20:
+            mem_res = await self.mempool.get_h160_tags(key.hex())
+            for asset, d in mem_res.items():
+                res[asset] = d
         return res
+
+    async def tag_check_address(self, address: str, asset: str):
+        check_asset(asset)
+        key = self.holder_key_from_address(address)
+        self.bump_cost(1.0)
+        return await self.db.is_h160_qualified(key, asset.encode('ascii'))
+
+    def format_v2(self, name: str, meta: dict, rec) -> dict:
+        '''The version 2 fields of an asset, named as in the node's getassetdata.'''
+        total = meta.get('sats_in_circulation', 0) if meta else 0
+        if rec is None:
+            # A version 1 record (M-2): effective flags follow reissuable.
+            reiss = bool(meta.get('reissuable')) if meta else False
+            rec = av2.new_record(metadata_mutable=reiss, remintable=reiss)
+        out = {
+            'version': rec['record_version'],
+            'issue_version': rec['issue_version'],
+            'kind': av2.V2_KIND_NAMES.get(rec['kind'], 'asset'),
+            'metadata_mutable': rec['metadata_mutable'],
+            'remintable': rec['remintable'],
+            'burned_total': rec['burned_total'],
+            'currently_burned': rec['currently_burned'],
+            'reminted_total': rec['burned_total'] - rec['currently_burned'],
+            'circulating': total - rec['currently_burned'],
+        }
+        if rec['metadata']:
+            out['metadata_hash'] = {'kind': av2.hash_field_kind(rec['metadata']),
+                                    'text': av2.hash_field_text(rec['metadata'])}
+        if rec['permanent']:
+            out['permanent_hash'] = {'kind': av2.hash_field_kind(rec['permanent']),
+                                     'text': av2.hash_field_text(rec['permanent'])}
+        toll = av2.decode_toll(rec['toll'])
+        if toll:
+            holder = av2.holder_of_script(toll['toll_holder'])
+            out['toll'] = {
+                'toll_amount': toll['toll_amount'],
+                'toll_holder_script': toll['toll_holder'].hex(),
+                'toll_holder_address': self.coin.holder_to_address(*holder) if holder else None,
+                'toll_amount_mutable': toll['toll_amount_mutable'],
+                'toll_holder_mutable': toll['toll_holder_mutable'],
+            }
+        if rec['kind'] == av2.V2_KIND_MINEABLE and rec['extra']:
+            reg = av2.parse_mineable(rec['extra'])
+            st = av2.mineable_state(reg, rec['height'], total, self.db.state.height)
+            st.update(total=reg['total'], per_block=reg['per_block'], interval=reg['nth_block'],
+                      units=reg['units'], fund_amount=reg['fund_amount'],
+                      fund_token=reg['name'][1:].decode() + '!')
+            out['mineable'] = st
+        elif rec['kind'] == av2.V2_KIND_VOTE and rec['extra']:
+            reg = av2.parse_vote_registration(rec['extra'])
+            out['vote'] = {
+                'source': reg['source'].decode(), 'options': reg['options'],
+                'ratio': [reg['ratio_num'], reg['ratio_den']],
+                'snapshot_height': reg['snapshot_height'] or rec['height'],
+                'end_height': reg['end_height'], 'quorum': reg['quorum'],
+                'threshold': reg['threshold'],
+                'registered_height': rec['height'],
+                'tally_addresses': [self.coin.holder_to_address(
+                    av2.HOLDER_K, av2.vote_tally_hash160(name.encode(), i)) for i in range(reg['options'])],
+            }
+        elif rec['kind'] == av2.V2_KIND_VAULT and rec['extra']:
+            mint = av2.parse_vault(rec['extra'])
+            out['vault'] = {k: (v.hex() if isinstance(v, bytes) else v) for k, v in mint.items()
+                            if k not in ('name', 'op', 'op_name')}
+            out['vault']['created_height'] = rec['height']
+        return out
+
+    async def asset_get_meta_v2(self, name: str, include_mempool=True):
+        '''blockchain.asset.get_meta plus the version 2 fields (protocol 1.13).'''
+        meta = await self.asset_get_meta(name, include_mempool)
+        if not meta:
+            return meta
+        rec = await self.db.lookup_asset_v2(name.encode('ascii'))
+        meta = dict(meta)
+        meta['v2'] = self.format_v2(name, meta, rec)
+        return meta
+
+    async def mineable_get_info(self, name: str):
+        check_asset(name)
+        if name[:1] != '&':
+            raise RPCError(BAD_REQUEST, f'{name} is not a mineable asset name')
+        meta = await self.asset_get_meta_v2(name, False)
+        if not meta or 'mineable' not in meta.get('v2', {}):
+            return None
+        return meta['v2']['mineable']
+
+    async def vote_get_info(self, name: str):
+        check_asset(name)
+        meta = await self.asset_get_meta_v2(name, False)
+        if not meta or 'vote' not in meta.get('v2', {}):
+            return None
+        return meta['v2']['vote']
+
+    async def assetauth_address(self, nrequired, owner_assets):
+        '''Token-controlled address of m-of-n owner or unique tokens (no lookup; same as the
+        node's createassetauthaddress without the warnings).'''
+        self.bump_cost(0.1)
+        if not isinstance(owner_assets, list) or not owner_assets:
+            raise RPCError(BAD_REQUEST, 'owner_assets must be a non-empty list')
+        if self.coin.P2AH_VERBYTE is None:
+            raise RPCError(BAD_REQUEST, 'this coin has no token-controlled addresses')
+        try:
+            pre = av2.assetauth_preimage(int(nrequired), [str(a) for a in owner_assets])
+            info = av2.parse_assetauth_preimage(pre)
+        except (av2.AssetV2Error, ValueError) as e:
+            raise RPCError(BAD_REQUEST, f'bad owner assets: {e}') from None
+        return {
+            'address': self.coin.holder_to_address(av2.HOLDER_A, info['hash160']),
+            'hash': info['hash160'].hex(),
+            'script': info['script'].hex(),
+            'scripthash': sha256(info['script'])[::-1].hex(),
+            'preimage': pre.hex(),
+            'nrequired': info['m'],
+            'owner_assets': [n.decode() for n in info['names']],
+        }
 
     async def restricted_frozen_history(self, asset: str, include_mempool=True):
         check_asset(asset)
@@ -2149,7 +2315,8 @@ class ElectrumX(SessionBase):
             'blockchain.asset.broadcasts': self.get_messages,
             'blockchain.asset.get_assets_with_prefix': self.get_assets_with_prefix,
             'blockchain.asset.list_addresses_by_asset': self.list_addresses_by_asset,
-            'blockchain.asset.get_meta': self.asset_get_meta,
+            'blockchain.asset.get_meta': (self.asset_get_meta_v2 if ptuple >= self.PROTOCOL_ASSETS_V2
+                                          else self.asset_get_meta),
 
             # 1.11
             'blockchain.asset.verifier_string': self.get_restricted_string,
@@ -2177,6 +2344,14 @@ class ElectrumX(SessionBase):
             'blockchain.asset.frozen_history': self.restricted_frozen_history,
             'blockchain.asset.restricted_associations_history': self.lookup_qualifier_associations_history,
         }
+        if ptuple >= self.PROTOCOL_ASSETS_V2:
+            handlers.update({
+                'blockchain.tag.address.list': self.tags_for_address,
+                'blockchain.tag.address.check': self.tag_check_address,
+                'blockchain.asset.mineable.get_info': self.mineable_get_info,
+                'blockchain.asset.vote.get_info': self.vote_get_info,
+                'blockchain.assetauth.address': self.assetauth_address,
+            })
 
         self.request_handlers = handlers
 

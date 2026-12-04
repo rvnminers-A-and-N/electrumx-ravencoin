@@ -70,6 +70,12 @@ class Coin:
     MEMPOOL_HISTOGRAM_REFRESH_SECS = 500
     P2PKH_VERBYTE = bytes.fromhex("00")
     P2SH_VERBYTES = [bytes.fromhex("05")]
+    # Token-controlled addresses (P2AH, assets_v2 section 7); None where the coin has none.
+    P2AH_VERBYTE = None
+    # The asset marker after OP_RVN_ASSET / OP_EVR_ASSET, and the K script of the chain's
+    # burn-mint address (assets_v2 section 10); None where the coin has none.
+    ASSET_MARKER = b'rvn'
+    BURN_MINT_ADDRESS = None
     RPC_PORT = 8332
     GENESIS_HASH = ('000000000019d6689c085ae165831e93'
                     '4ff763ae46a2a6c172b3f1b60a8ce26f')
@@ -184,8 +190,31 @@ class Coin:
             return cls.hash160_to_P2PKH_script(hash160)
         if verbyte in cls.P2SH_VERBYTES:
             return ScriptPubKey.P2SH_script(hash160)
+        if cls.P2AH_VERBYTE is not None and verbyte == cls.P2AH_VERBYTE:
+            return ScriptPubKey.P2AH_script(hash160)
 
         raise CoinError('invalid address: {}'.format(address))
+
+    @classmethod
+    def address_to_holder(cls, address):
+        '''(holder type 1/2/3, hash160) of a K, S or A address (assets_v2 section 3).'''
+        script = cls.pay_to_address_script(address)
+        from electrumx.lib.assets_v2 import holder_of_script
+        return holder_of_script(script)
+
+    @classmethod
+    def holder_to_address(cls, holder_type, hash160):
+        '''Base58 address of a holder, or None for a type this coin has no address for.'''
+        verbyte = {1: cls.P2PKH_VERBYTE, 2: cls.P2SH_VERBYTES[0], 3: cls.P2AH_VERBYTE}.get(holder_type)
+        if verbyte is None:
+            return None
+        return Base58.encode_check(verbyte + hash160)
+
+    @classmethod
+    def burn_mint_script(cls):
+        if not cls.BURN_MINT_ADDRESS:
+            return None
+        return cls.pay_to_address_script(cls.BURN_MINT_ADDRESS)
 
     @classmethod
     def header_hash(cls, header):
@@ -227,6 +256,8 @@ class Ravencoin(Coin):
     XPRV_VERBYTES = bytes.fromhex("0488ADE4")
     P2PKH_VERBYTE = bytes.fromhex("3C")
     P2SH_VERBYTES = [bytes.fromhex("7A")]
+    P2AH_VERBYTE = bytes([40])
+    BURN_MINT_ADDRESS = 'RXBurnMintXXXXXXXXXXXXXXXXXXYqLr8T'
     GENESIS_HASH = ('0000006b444bc2f2ffe627be9d9e7e7a'
                     '0730000870ef6eb6da46c8eae389df90')
     DEFAULT_MAX_SEND = 10_000_000
@@ -276,6 +307,8 @@ class RavencoinTestnet(Ravencoin):
     XPRV_VERBYTES = bytes.fromhex("04358394")
     P2PKH_VERBYTE = bytes.fromhex("6F")
     P2SH_VERBYTES = [bytes.fromhex("C4")]
+    P2AH_VERBYTE = bytes([43])
+    BURN_MINT_ADDRESS = 'n1BurnMintXXXXXXXXXXXXXXXXXXbVTQiY'
     WIF_BYTE = bytes.fromhex("EF")
     GENESIS_HASH = ('000000ecfc5e6324a079542221d00e10'
                     '362bdc894d56500c414060eea8a3ad5a')
@@ -291,3 +324,23 @@ class RavencoinTestnet(Ravencoin):
     PEERS = [
         "rvn4lyfe.com t50011 s50012",
     ]
+
+
+class RavencoinRegtest(RavencoinTestnet):
+    '''Local regression-test chain (loopback only; never peers).'''
+    NET = "regtest"
+    GENESIS_HASH = ('0b2c703dc93bb63a36c4e33b85be4855'
+                    'ddbca2ac951a7a0a29b8de0408200a3c')
+    X16RV2_ACTIVATION_TIME = 1569931200
+    KAWPOW_ACTIVATION_TIME = 3582830167
+    KAWPOW_ACTIVATION_HEIGHT = -1
+    CHAIN_SIZE = 0
+    CHAIN_SIZE_HEIGHT = 0
+    AVG_BLOCK_SIZE = 400
+    RPC_PORT = 18443
+    PEERS = []
+    REORG_LIMIT = 1000
+
+    @classmethod
+    def static_header_offset(cls, height):
+        return height * cls.BASIC_HEADER_SIZE

@@ -230,6 +230,13 @@ class ScriptPubKey(object):
                 + bytes([OpCodes.OP_EQUAL]))
 
     @classmethod
+    def P2AH_script(cls, hash160):
+        '''Token-controlled address (P2AH): OP_DUP OP_HASH160 <20> OP_EQUAL OP_NIP.'''
+        return (bytes([OpCodes.OP_DUP, OpCodes.OP_HASH160])
+                + Script.push_data(hash160)
+                + bytes([OpCodes.OP_EQUAL, OpCodes.OP_NIP]))
+
+    @classmethod
     def P2PKH_script(cls, hash160):
         return (bytes([OpCodes.OP_DUP, OpCodes.OP_HASH160])
                 + Script.push_data(hash160)

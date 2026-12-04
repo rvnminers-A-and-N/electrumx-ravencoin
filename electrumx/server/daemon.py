@@ -223,6 +223,10 @@ class Daemon(object):
         '''Update our record of the daemon's mempool hashes.'''
         return await self._send_single('getrawmempool')
 
+    async def getblockchaininfo(self):
+        '''Return the result of the 'getblockchaininfo' RPC call (deployment states).'''
+        return await self._send_single('getblockchaininfo')
+
     async def getnetworkinfo(self):
         '''Return the result of the 'getnetworkinfo' RPC call.'''
         return await self._send_single('getnetworkinfo')

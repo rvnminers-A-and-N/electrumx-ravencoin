@@ -25,6 +25,7 @@ from typing import Callable, Dict, Optional, List
 from aiorpcx import CancelledError, run_in_thread, spawn
 
 import electrumx
+from electrumx.lib import assets_v2 as av2
 from electrumx.lib.addresses import public_key_to_address
 from electrumx.lib.hash import hash_to_hex_str, HASHX_LEN
 from electrumx.lib.script import is_unspendable_legacy, \
@@ -43,6 +44,7 @@ from electrumx.server.db import (
     PREFIX_H160_TAG_HISTORY, PREFIX_ASSOCIATION_HISTORY, PREFIX_FREEZE_HISTORY, PREFIX_UTXO_HISTORY,
     PREFIX_HASHX_LOOKUP
 )
+from electrumx.server.db import V2_SUFFIX, V2_UNDO_MARK
 from electrumx.server.env import Env
 from electrumx.server.daemon import Daemon
 
@@ -446,6 +448,11 @@ class BlockProcessor:
         
         self.backed_up_event = asyncio.Event()
 
+        # Deployments built on assets_v2: name -> first active height, learnt from the node.
+        # Blocks at or below activation_known_through are inactive for deployments not in it.
+        self.activations = {}
+        self.activation_known_through = -1
+
         # When the lock is acquired, in-memory chain state is consistent with state.height.
         # This is a requirement for safe flushing.
         self.state_lock = asyncio.Lock()
@@ -459,6 +466,58 @@ class BlockProcessor:
             async with self.state_lock:
                 return await coro
         return await asyncio.shield(run_locked())
+
+    DEPLOYMENTS = ('assets_v2', 'vote_tokens', 'vault_assets', 'tolls')
+
+    async def refresh_activations(self, daemon_height):
+        '''Learn from the node which deployments are active, and since which height.
+
+        Only the node knows the deployment states; BIP9 'since' of an active deployment is
+        final for the chain. A deployment the node does not report (an older node, another
+        chain) is inactive: its forms are then never interpreted.
+        '''
+        if self.activation_known_through >= daemon_height or \
+                all(self.activations.get(n) is not None for n in self.DEPLOYMENTS):
+            return
+        try:
+            info = await self.daemon.getblockchaininfo()
+        except Exception as e:
+            logger.warning(f'cannot read deployment states from the daemon: {e!r}')
+            return
+        forks = {}
+        for key in ('bip9_softforks', 'softforks'):
+            val = info.get(key)
+            if isinstance(val, dict):
+                forks.update(val)
+            elif isinstance(val, list):
+                forks.update({d.get('id'): d for d in val if isinstance(d, dict)})
+        for name in self.DEPLOYMENTS:
+            dep = forks.get(name)
+            if not isinstance(dep, dict) or self.activations.get(name) is not None:
+                continue
+            bip9 = dep.get('bip9') if isinstance(dep.get('bip9'), dict) else dep
+            if bip9.get('status') == 'active' and bip9.get('since') is not None:
+                self.activations[name] = int(bip9['since'])
+                logger.info(f'deployment {name} active from height {self.activations[name]:,d}')
+        self.activation_known_through = max(self.activation_known_through,
+                                            min(int(info.get('blocks', daemon_height)), daemon_height))
+
+    def is_zero_update(self, script):
+        '''True for an R (assets_v2 update) output of amount 0, which never enters the UTXO set.'''
+        script = bytes(script)
+        if b'\xc0' not in script:
+            return False
+        env = av2.parse_envelope(script, self.coin.ASSET_MARKER)
+        if env is None or env[1] != av2.LETTER_UPDATE_V2:
+            return False
+        try:
+            return av2.parse_update(env[2])['amount'] == 0
+        except av2.AssetV2Error:
+            return False
+
+    def is_active(self, name, height):
+        since = self.activations.get(name)
+        return since is not None and height >= since
 
     async def next_block_hashes(self):
         daemon_height = await self.daemon.height()
@@ -760,7 +819,180 @@ class BlockProcessor:
             return idb
 
         spend_utxo = self.spend_utxo
-        
+
+        # ---- assets_v2 helpers (the node validated the block; these only record it)
+        height = block.height
+        v2_active = self.is_active('assets_v2', height)
+        burn_mint_script = self.coin.burn_mint_script() if v2_active else None
+        legacy_touched = set()
+        v2_touched = set()
+
+        def get_legacy(asset_id):
+            b = self.asset_metadata.get(asset_id, None)
+            if b is None:
+                b = self.db.asset_db.get(PREFIX_METADATA + asset_id)
+            return b
+
+        def put_legacy(asset_id, record: bytes):
+            # Undo keeps the record as it was before the block (first change only).
+            if asset_id not in legacy_touched:
+                legacy_touched.add(asset_id)
+                prior = get_legacy(asset_id) or b''
+                internal_metadata_undo_info.append(asset_id + bytes([len(prior)]) + prior)
+            put_metadata(asset_id, record)
+
+        def decode_legacy(b):
+            dp = DataParser(b)
+            sats, = unpack_le_uint64(dp.read_bytes(8))
+            div = dp.read_int()
+            reissuable = dp.read_int()
+            has_ipfs = dp.read_int()
+            ipfs = dp.read_bytes(34) if has_ipfs else None
+            return sats, div, reissuable, ipfs
+
+        def encode_legacy(sats, div, reissuable, ipfs, idx_b, tx_numb_):
+            return (to_le_uint64(sats) + bytes([div, 1 if reissuable else 0])
+                    + ((b'\x01' + ipfs) if ipfs else b'\0') + idx_b + tx_numb_)
+
+        def get_v2(asset_id):
+            b = self.asset_metadata.get(asset_id + V2_SUFFIX, None)
+            if b is None:
+                b = self.db.asset_db.get(PREFIX_METADATA + asset_id + V2_SUFFIX)
+            return av2.decode_record(b) if b else None
+
+        def put_v2(asset_id, rec):
+            if asset_id not in v2_touched:
+                v2_touched.add(asset_id)
+                prior = self.asset_metadata.get(asset_id + V2_SUFFIX, None)
+                if prior is None:
+                    prior = self.db.asset_db.get(PREFIX_METADATA + asset_id + V2_SUFFIX) or b''
+                internal_metadata_undo_info.append(asset_id + bytes([V2_UNDO_MARK])
+                                                   + to_le_uint32(len(prior))[:2] + prior)
+            put_metadata(asset_id + V2_SUFFIX, av2.encode_record(rec))
+
+        def v2_or_legacy(asset_id):
+            # M-2: a version 1 record has metadata_mutable = remintable = reissuable.
+            rec = get_v2(asset_id)
+            if rec is None:
+                legacy = get_legacy(asset_id)
+                _sats, _div, reiss, ipfs = decode_legacy(legacy)
+                rec = av2.new_record(metadata_mutable=bool(reiss), remintable=bool(reiss),
+                                     metadata=ipfs or b'')
+            return rec
+
+        def legacy_ipfs(field):
+            # The legacy record holds only 34-byte hash fields; CIDv1 lives in the v2 part.
+            return field if field and len(field) == 34 else None
+
+        def burn_counts(name: bytes):
+            # R-1: root, sub and restricted assets only.
+            return not (name[:1] in (b'#', b'&', b'^') or b'!' in name or b'#' in name
+                        or b'~' in name or b'^' in name)
+
+        def create_registered_asset(name, units, field, kind, extra, idx_b, tx_numb_):
+            asset_id = lookup_or_add_asset_id(name, False)
+            put_legacy(asset_id, encode_legacy(0, units, False, legacy_ipfs(field), idx_b, tx_numb_))
+            put_metadata_history(asset_id + idx_b + tx_numb_, to_le_uint64(0) + bytes([units])
+                                 + (legacy_ipfs(field) or b''))
+            internal_metadata_history_undo_info.append(asset_id + idx_b + tx_numb_)
+            # C-10, VR-9: created as a version 1 record with total 0, nothing mutable.
+            put_v2(asset_id, av2.new_record(metadata=field or b'', kind=kind, extra=extra, height=height))
+            add_asset_touched(name.decode('ascii'))
+            return asset_id
+
+        def handle_op_return(script, idx, tx_numb_, is_coinbase):
+            # Registrations live in OP_RETURN outputs: mineable (MNBL), vote tokens (VTKN),
+            # vault assets (VLT). Before their deployment they are plain data (A-6).
+            if is_coinbase:
+                return
+            payload = av2.op_return_payload(script)
+            if not payload:
+                return
+            idx_b = to_le_uint32(idx)
+            try:
+                if payload[:4] == av2.MAGIC_MINEABLE and v2_active:
+                    reg = av2.parse_mineable(payload)
+                    create_registered_asset(reg['name'], reg['units'], reg['hash'],
+                                            av2.V2_KIND_MINEABLE, payload, idx_b, tx_numb_)
+                elif payload[:4] == av2.MAGIC_VOTE and self.is_active('vote_tokens', height):
+                    reg = av2.parse_vote_registration(payload)
+                    create_registered_asset(reg['name'], reg['units'], reg['document'],
+                                            av2.V2_KIND_VOTE, payload, idx_b, tx_numb_)
+                elif payload[:3] == av2.MAGIC_VAULT and self.is_active('vault_assets', height):
+                    op = av2.parse_vault(payload)
+                    if op['op'] == 1:
+                        create_registered_asset(op['name'], op['units'], op['metadata'],
+                                                av2.V2_KIND_VAULT, payload, idx_b, tx_numb_)
+                    else:
+                        asset_id = lookup_or_add_asset_id(op['name'])
+                        rec = v2_or_legacy(asset_id)
+                        if op['op'] == 5 and op.get('metadata'):
+                            rec['metadata'] = op['metadata']
+                        put_v2(asset_id, rec)
+                        add_asset_touched(op['name'].decode('ascii'))
+            except (av2.AssetV2Error, ChainError, UnicodeDecodeError) as e:
+                logger.warning(f'height {height}: unreadable registration output: {e!r}')
+
+        def handle_v2_letter(script_type, data, hashX, idx_b, tx_numb_):
+            '''Q (issue) and R (update) outputs; returns the asset name.'''
+            nonlocal utxo_count_delta
+            if script_type == b'Q':
+                info = av2.parse_issue(data)
+                name = info['name']
+                asset_id = lookup_or_add_asset_id(name, False)
+                sats = to_le_uint64(info['amount'])
+                append_hashX(hashX)
+                put_utxo(tx_hash + idx_b, hashX + tx_numb_ + sats + asset_id)
+                put_legacy(asset_id, encode_legacy(info['amount'], info['units'], info['reissuable'],
+                                                   legacy_ipfs(info['metadata']), idx_b, tx_numb_))
+                put_metadata_history(asset_id + idx_b + tx_numb_, sats + bytes([info['units']])
+                                     + (legacy_ipfs(info['metadata']) or b''))
+                internal_metadata_history_undo_info.append(asset_id + idx_b + tx_numb_)
+                put_v2(asset_id, av2.new_record(
+                    issue_version=2, record_version=2, metadata_mutable=info['metadata_mutable'],
+                    remintable=info['remintable'], metadata=info['metadata'],
+                    permanent=info['permanent'], toll=av2.encode_toll(info['toll']), height=height))
+                return name
+            info = av2.parse_update(data)
+            name = info['name']
+            asset_id = lookup_or_add_asset_id(name)
+            legacy = get_legacy(asset_id)
+            if legacy is None:
+                raise ChainError(f'update of {name} without a record')
+            total, div, reiss, ipfs = decode_legacy(legacy)
+            rec = v2_or_legacy(asset_id)
+            op = info['op']
+            if op == av2.UPDATE_REISSUE:
+                total += info['amount']
+                if info['units'] != 0xff:
+                    div = info['units']
+            elif op == av2.UPDATE_REMINT:
+                rec['currently_burned'] = max(0, rec['currently_burned'] - info['amount'])
+            if rec['kind'] == av2.V2_KIND_PLAIN and b'#' not in name:
+                reiss = info['reissuable']
+            rec['record_version'] = 2
+            rec['metadata_mutable'] = info['metadata_mutable']
+            rec['remintable'] = info['remintable']
+            if info['metadata']:
+                rec['metadata'] = info['metadata']
+                ipfs = legacy_ipfs(info['metadata'])
+            if info['permanent']:
+                rec['permanent'] = info['permanent']
+            if info['toll'] is not None:
+                rec['toll'] = av2.encode_toll(info['toll'])
+            put_legacy(asset_id, encode_legacy(total, div, reiss, ipfs, idx_b, tx_numb_))
+            put_v2(asset_id, rec)
+            put_metadata_history(asset_id + idx_b + tx_numb_, to_le_uint64(info['amount'])
+                                 + bytes([info['units']]) + (legacy_ipfs(info['metadata']) or b''))
+            internal_metadata_history_undo_info.append(asset_id + idx_b + tx_numb_)
+            append_hashX(hashX)
+            if info['amount'] > 0:
+                put_utxo(tx_hash + idx_b, hashX + tx_numb_ + to_le_uint64(info['amount']) + asset_id)
+            else:
+                # F-6: an R output with amount 0 never enters the UTXO set.
+                utxo_count_delta -= 1
+            return name
+
         update_hashX_touched = self.touched.update
         add_asset_touched = self.asset_touched.add
         add_qualifier_touched = self.qualifier_touched.add
@@ -793,9 +1025,13 @@ class BlockProcessor:
                 current_verifier_string = None
                 qualifiers_idx = None
                 restricted_idx = None
+                is_coinbase = False
+                asset_in_sums = defaultdict(int)
+                asset_out_sums = defaultdict(int)
                 # Spend the inputs
                 for txin in tx.inputs:
                     if txin.is_generation():  # Don't spend block rewards
+                        is_coinbase = True
                         continue
                     utxo_count_delta -= 1
                     cache_value = spend_utxo(bytes(txin.prev_hash), txin.prev_idx)
@@ -805,6 +1041,13 @@ class BlockProcessor:
                     assert len(hashX) == HASHX_LEN
                     append_hashX(hashX)
                     inputHashXs[hashX].add(asset_id)
+                    if asset_id != NULL_U32:
+                        asset_in_sums[asset_id] += unpack_le_uint64(cache_value[-12:-4])[0]
+
+                # Registrations first: the units they create may be outputs of the same transaction.
+                for idx, txout in enumerate(tx.outputs):
+                    if txout.pk_script[:1] == b'\x6a':
+                        handle_op_return(txout.pk_script, idx, tx_numb, is_coinbase)
 
                 # Add the new UTXOs
                 for idx, txout in enumerate(tx.outputs):
@@ -938,6 +1181,28 @@ class BlockProcessor:
                                 internal_freeze_history_undo_info.append(asset_id + idx + tx_numb)
 
                                 add_freeze_touched(asset_name.decode())
+                            elif v2_active and av2.parse_typed_null(txout.pk_script) is not None:
+                                # Typed tag or freeze of a P2SH or P2AH holder (assets_v2 N-1). The holder
+                                # key is the type byte and the hash, so it never meets a key-hash holder.
+                                holder_type, h160, asset_name, flag_i = av2.parse_typed_null(txout.pk_script)
+                                flag = bytes([flag_i])
+                                holder_key = bytes([holder_type]) + h160
+                                asset_id = lookup_or_add_asset_id(asset_name, False)
+                                h160_id = lookup_or_add_h160_id(holder_key)
+
+                                current_latest_tag = self.tags.get(asset_id + h160_id, None)
+                                if current_latest_tag is None:
+                                    current_latest_tag = self.db.asset_db.get(PREFIX_ASSET_TAG_CURRENT + asset_id + h160_id)
+                                if current_latest_tag is None:
+                                    current_latest_tag = b'\xff' * (4 + 5)
+                                internal_tag_undo_info.append(asset_id + h160_id + current_latest_tag)
+                                put_tag(asset_id + h160_id, idx + tx_numb)
+
+                                put_tag_history(asset_id + h160_id + idx + tx_numb, flag)
+                                internal_tag_history_undo_info.append(asset_id + h160_id + idx + tx_numb)
+
+                                add_qualifier_touched(asset_name.decode())
+                                add_h160_touched(holder_key)
                             else:
                                 raise Exception('Bad null asset script ops')
                         except Exception as e:
@@ -979,6 +1244,15 @@ class BlockProcessor:
                         if op != b'rvn':
                             raise Exception("Expected {}, was {}".format(b'rvn', op))
                         script_type = asset_deserializer.read_byte()
+                        if script_type in (b'Q', b'R'):
+                            idx_b = to_le_uint32(idx)
+                            rest = asset_deserializer.data[asset_deserializer.cursor:]
+                            v2_name = handle_v2_letter(script_type, rest, hashX, idx_b, tx_numb)
+                            if v2_name[:1] == b'$':
+                                current_restricted_asset = v2_name
+                                restricted_idx = idx_b
+                            add_asset_touched(v2_name.decode('ascii'))
+                            return
                         asset_name_len, asset_name = asset_deserializer.read_var_bytes_tuple_bytes()
                         idx_b = to_le_uint32(idx)
                         if asset_name[0] == b'$'[0]:
@@ -1114,6 +1388,17 @@ class BlockProcessor:
                                 put_utxo(tx_hash + to_le_uint32(idx),
                                         hashX + tx_numb + sats +
                                         asset_id)
+                                amount_t, = unpack_le_uint64(sats)
+                                asset_out_sums[asset_id] += amount_t
+                                if burn_mint_script is not None and \
+                                        txout.pk_script[:len(burn_mint_script)] == burn_mint_script and \
+                                        burn_counts(asset_name):
+                                    # R-1: units sent to the burn-mint holder may be reminted.
+                                    rec = v2_or_legacy(asset_id)
+                                    rec['burned_total'] += amount_t
+                                    rec['currently_burned'] += amount_t
+                                    put_v2(asset_id, rec)
+                                    add_asset_touched(asset_name.decode('ascii'))
 
                                 if not asset_deserializer.is_finished():
                                     if (b'!' in asset_name or b'~' in asset_name) and asset_id in inputHashXs[hashX]:
@@ -1251,6 +1536,25 @@ class BlockProcessor:
                         add_association_touched(f'#{qualifier}')
 
 
+                # Mineable claims (coinbase), vote token claims and vault operations create
+                # (or melt) units without an issue output: their supply is outputs - inputs.
+                for asset_id in set(asset_out_sums) | set(asset_in_sums):
+                    delta = asset_out_sums[asset_id] - asset_in_sums[asset_id]
+                    if delta == 0:
+                        continue
+                    name_b = self.db.get_asset_for_id(asset_id)
+                    if name_b is None:
+                        name_b = next((k for k, v in self.new_asset_ids.items() if v == asset_id), None)
+                    if not name_b or not (name_b[:1] in (b'&', b'^') or b'^' in name_b):
+                        continue
+                    legacy = get_legacy(asset_id)
+                    if legacy is None:
+                        continue
+                    total, div, reiss, ipfs = decode_legacy(legacy)
+                    put_legacy(asset_id, encode_legacy(max(0, total + delta), div, reiss, ipfs,
+                                                       legacy[-9:-5], legacy[-5:]))
+                    add_asset_touched(name_b.decode('ascii'))
+
                 append_hashXs(hashXs)
                 update_hashX_touched(hashXs)
                 append_tx_hash(tx_hash)
@@ -1293,17 +1597,31 @@ class BlockProcessor:
         assert height > 0
 
         assets_touched = set()
-        data_parser = DataParser(self.db.read_metadata_undo_info(height))
-        while not data_parser.is_finished():
-            asset_id = data_parser.read_bytes(4)
-            asset = self.db.get_asset_for_id(asset_id)
-            assert asset
-            assets_touched.add(asset.decode())
-            metadata = data_parser.read_var_bytes()
-            if not metadata:
-                self.asset_metadata_deletes.append(PREFIX_METADATA + asset_id)
+        # Entries are in block order and an asset may appear more than once (an issue and an
+        # update in one block): the record before the block is the first entry for each key.
+        undo_raw = self.db.read_metadata_undo_info(height) or b''
+        pos = 0
+        prior_by_key = {}
+        while pos + 5 <= len(undo_raw):
+            asset_id = undo_raw[pos:pos + 4]
+            mark = undo_raw[pos + 4]
+            if mark == V2_UNDO_MARK:
+                n = int.from_bytes(undo_raw[pos + 5:pos + 7], 'little')
+                key, metadata = asset_id + V2_SUFFIX, undo_raw[pos + 7:pos + 7 + n]
+                pos += 7 + n
             else:
-                self.asset_metadata[asset_id] = metadata
+                key, metadata = asset_id, undo_raw[pos + 5:pos + 5 + mark]
+                pos += 5 + mark
+            prior_by_key.setdefault(key, (asset_id, metadata))
+        for key, (asset_id, metadata) in prior_by_key.items():
+            asset = self.db.get_asset_for_id(asset_id)
+            if asset:
+                assets_touched.add(asset.decode())
+            if not metadata:
+                self.asset_metadata.pop(key, None)
+                self.asset_metadata_deletes.append(PREFIX_METADATA + key)
+            else:
+                self.asset_metadata[key] = metadata
         data_parser = DataParser(self.db.read_metadata_history_undo_info(height))
         while not data_parser.is_finished():
             key = data_parser.read_bytes(4 + 4 + 5)
@@ -1456,6 +1774,9 @@ class BlockProcessor:
                     # Spend the TX outputs.  Be careful with unspendable
                     # outputs - we didn't save those in the first place.
                     if is_unspendable(txout.pk_script):
+                        continue
+                    if self.is_zero_update(txout.pk_script):
+                        # F-6: an R output with amount 0 was never added.
                         continue
                     utxo_count_delta -= 1
                     cache_value = spend_utxo(tx_hash, idx)
@@ -1703,6 +2024,7 @@ class BlockProcessor:
                         logger.info(f'caught up to daemon height {daemon_height:,d}')
 
                 if hex_hashes:
+                    await self.refresh_activations(daemon_height)
                     # Shielded so that cancellations from shutdown don't lose work
                     await self.advance_blocks(hex_hashes)
                 else:

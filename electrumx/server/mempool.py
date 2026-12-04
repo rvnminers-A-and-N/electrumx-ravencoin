@@ -19,6 +19,7 @@ import attr
 from aiorpcx import TaskGroup, run_in_thread, sleep
 from asyncio import Lock
 
+from electrumx.lib import assets_v2 as av2
 from electrumx.lib.addresses import public_key_to_address
 from electrumx.lib.hash import hash_to_hex_str, hex_str_to_hash
 from electrumx.lib.script import OpCodes, ScriptError, Script
@@ -771,6 +772,40 @@ class MemPool(object):
                             asset_deserializer = DataParser(asset_script)
                             asset_deserializer.read_bytes(3)
                             asset_type = asset_deserializer.read_int()
+                            if asset_type in (b"Q"[0], b"R"[0]):
+                                # assets_v2 issue / update: unconfirmed balance and record.
+                                rest = asset_deserializer.data[asset_deserializer.cursor:]
+                                if asset_type == b"Q"[0]:
+                                    info = av2.parse_issue(rest)
+                                else:
+                                    info = av2.parse_update(rest)
+                                asset_name = info["name"].decode("ascii")
+                                if asset_name[0] == "$":
+                                    restricted_asset = asset_name
+                                    restricted_asset_pos = vout_n
+                                meta34 = info["metadata"] if len(info["metadata"]) == 34 else None
+                                d = {
+                                    "sats_in_circulation": info["amount"]
+                                    if asset_type == b"Q"[0] or info["op"] == av2.UPDATE_REISSUE else 0,
+                                    "divisions": info["units"],
+                                    "reissuable": info["reissuable"],
+                                    "has_ipfs": bool(meta34),
+                                    "source": {"tx_hash": hash_to_hex_str(tx_hash), "tx_pos": vout_n,
+                                               "height": -1},
+                                }
+                                if meta34:
+                                    d["ipfs"] = base_encode(meta34, 58)
+                                if asset_type == b"Q"[0]:
+                                    creates[asset_name] = d
+                                    tx_to_create[tx_hash].add(asset_name)
+                                else:
+                                    reissues[asset_name] = d
+                                    tx_to_reissue[tx_hash].add(asset_name)
+                                if info["amount"] > 0:
+                                    txout_tuple_list.append((hashX, info["amount"], asset_name))
+                                else:
+                                    txout_tuple_list.append((hashX, 0, None))
+                                continue
                             asset_name = asset_deserializer.read_var_bytes_as_ascii()
                             if asset_name[0] == "$":
                                 restricted_asset = asset_name
