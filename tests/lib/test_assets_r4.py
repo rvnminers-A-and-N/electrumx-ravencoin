@@ -249,3 +249,57 @@ def test_name_state_round_trip():
     d = r4.decode_name_state(b)
     assert (d['idx'], d['height'], d['holder_type'], d['status'], d['detail'], d['payload']) == \
         (3, 77, 1, r4.RS_BAD, 'bad address entry', b'NMR')
+
+
+# ---------------------------------------------------------------- payload version 2 (asset-voting.md section 10)
+
+def _vectors():
+    import json
+    import os
+    with open(os.path.join(os.path.dirname(__file__), '..', 'data', 'asset_vote_vectors.json')) as f:
+        return json.load(f)
+
+
+def test_phase1_payload_vectors():
+    '''The node's payload rows (src/test/data/asset_vote_vectors.json of feat/qt-voting-v2), versions 1 and 2.'''
+    checked = 0
+    for row in _vectors()['payloads']:
+        d = r4.vote_payload(bytes.fromhex(row['script']))
+        p = r4.decode_phase1_proposal(d, 'rvn') if d else None
+        b = r4.decode_phase1_ballot(d) if d else None
+        if row['proposal']:
+            exp = row['proposal']
+            assert p is not None, row['name']
+            assert p['version'] == exp.get('version', 1), row['name']
+            assert (p['options'], p['snapshot'], p['end'], p['quorum'], p['threshold'], p['asset']) == \
+                (exp['options'], exp['snapshot_height'], exp['end_height'], exp['quorum'], exp['threshold'],
+                 exp['asset_name']), row['name']
+            assert p['doc_hash'].hex() == exp['document_hash'], row['name']
+        else:
+            assert p is None, row['name']
+        if row['ballot']:
+            exp = row['ballot']
+            assert b == (bytes.fromhex(exp['proposal'])[::-1], bytes.fromhex(exp['snapshot_tag']), exp['choice'],
+                         exp.get('version', 1)), row['name']
+        else:
+            assert b is None, row['name']
+        checked += 1
+    assert checked >= 29
+
+
+def test_phase1_version_2_view_and_holders():
+    v2 = b'AV\x02\x01' + _proposal()[4:]
+    p = r4.decode_phase1_proposal(v2, 'rvn')
+    assert p['version'] == 2
+    assert r4.phase1_proposal_view(b'\x01' * 32, 5, 'ab', False, p, 70)['version'] == 2
+    assert r4.phase1_proposal_view(b'\x01' * 32, 5, 'ab', False,
+                                   r4.decode_phase1_proposal(_proposal(), 'rvn'), 70)['version'] == 1
+    assert r4.decode_phase1_proposal(b'AV\x03\x01' + _proposal()[4:], 'rvn') is None
+    # A P2AH spend: one push of the preimage; version 2 adds the token-controlled candidate
+    pre = b'\x51' + b'\x05ABCD!'
+    ss = bytes([len(pre)]) + pre
+    h = r4.hash160(pre)
+    assert [c[0] for c in r4.av_holder_candidates(ss, 1)] == [av2.HOLDER_K, av2.HOLDER_S]
+    c = r4.av_holder_candidates(ss, 2)
+    assert c[-1] == (av2.HOLDER_A, h, av2.base_script(av2.HOLDER_A, h))
+    assert av2.base_script(av2.HOLDER_A, h) == b'\x76\xa9\x14' + h + b'\x87\x77'

@@ -1447,21 +1447,52 @@ class BlockProcessor:
         def r4_phase1(tx, tx_hash, tx_spent, tx_numb_be):
             prop_done = False
             seen_ballots = set()
+            v2_block = self.is_active('assets_v2', height)
+
+            def v2_coin(entry):
+                return self.is_active('assets_v2', coin_height(entry[3]))
+
+            def input_holders(version):
+                '''[(input index, holder type, hash160)] of the inputs that vote: signed ALL by a key or
+                script holder, or (version 2) spent from a token-controlled output made with assets_v2.'''
+                out = []
+                for i, entry in enumerate(tx_spent):
+                    txin = tx.inputs[i]
+                    signed = r4.signed_all(bytes(txin.script), tx.witness[i] if tx.witness else ())
+                    for ht, h160, script in r4.av_holder_candidates(bytes(txin.script), version):
+                        if script_hashX(script) != entry[0]:
+                            continue
+                        if ht == av2.HOLDER_A:
+                            if not v2_coin(entry):
+                                continue        # the P2AH base before assets_v2 has no holder
+                        elif not signed:
+                            continue
+                        elif ht == av2.HOLDER_S and r4_chain == 'rvn' and entry[1] is not None \
+                                and not v2_coin(entry):
+                            continue        # no S holder of an asset coin before P2SH assets (RVN)
+                        out.append((i, ht, h160))
+                return out
+
             for txout in tx.outputs:
                 d = r4.vote_payload(bytes(txout.pk_script))
                 if d is None:
                     continue
                 if not prop_done:
                     p = r4.decode_phase1_proposal(d, r4_chain)
+                    if p is not None and p['version'] >= 2 and not v2_block:
+                        p = None        # a version 2 proposal is one only in a block with assets_v2
                     if p is not None:
                         prop_done = True
                         token = r4.owner_token_of_vote_asset(p['asset'])
                         official = False
                         if token:
                             tb = token.encode()
+                            auth = {i for i, ht, _h in input_holders(p['version']) if ht == av2.HOLDER_A}
                             for i, entry in enumerate(tx_spent):
-                                if entry[1] is not None and name_of(entry[1]) == tb and \
-                                        r4.signed_all(bytes(tx.inputs[i].script), tx.witness[i] if tx.witness else ()):
+                                # the owner token moved with ALL signatures, or (version 2) out of a
+                                # token-controlled address, whose tokens had to move with it
+                                if entry[1] is not None and name_of(entry[1]) == tb and (i in auth or r4.signed_all(
+                                        bytes(tx.inputs[i].script), tx.witness[i] if tx.witness else ())):
                                     official = True
                                     break
                         put_state(STATE_AV1_PROP + tx_hash, r4.encode_phase1_proposal(p, d, height, official))
@@ -1470,20 +1501,11 @@ class BlockProcessor:
                 b = r4.decode_phase1_ballot(d)
                 if b is None or b[0] in seen_ballots:
                     continue
+                raw = self.get_state_key(STATE_AV1_PROP + b[0])
+                if raw is None or raw[5 + 2] != b[3]:
+                    continue        # no such proposal, or a ballot of another version
                 seen_ballots.add(b[0])
-                if self.get_state_key(STATE_AV1_PROP + b[0]) is None:
-                    continue
-                holders = set()
-                for i, entry in enumerate(tx_spent):
-                    txin = tx.inputs[i]
-                    if not r4.signed_all(bytes(txin.script), tx.witness[i] if tx.witness else ()):
-                        continue
-                    for ht, h160, script in r4.holder_candidates(bytes(txin.script)):
-                        if script_hashX(script) != entry[0]:
-                            continue
-                        if ht == av2.HOLDER_S and r4_chain == 'rvn' and entry[1] is not None:
-                            continue        # no S holder of an asset coin before P2SH assets (RVN)
-                        holders.add((ht, h160))
+                holders = {(ht, h) for _i, ht, h in input_holders(b[3])}
                 put_state(STATE_AV1_BALLOT + b[0] + tx_numb_be,
                           tx_hash + r4.encode_phase1_ballot(b[2], b[1], sorted(holders)))
 

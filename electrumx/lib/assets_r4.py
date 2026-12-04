@@ -410,14 +410,29 @@ def owner_token_of_vote_asset(name: str):
 
 # ------------------------------------------------------------------------------- phase-1 votes
 
+AV_VERSIONS = (1, 2)      # 2: token-controlled (P2AH) holders, in blocks with assets_v2 (asset-voting.md 10)
+
+
+def av_holder_candidates(script_sig: bytes, version: int):
+    '''holder_candidates plus, for a version 2 vote, the token-controlled script of the last push (a P2AH
+    preimage). The caller keeps the one whose hashX is the spent coin's, and a token-controlled one only
+    for a coin made with assets_v2; such an input needs no signature (asset-voting.md 10, rule 4).'''
+    out = holder_candidates(script_sig)
+    if version >= 2 and out:
+        h = out[0][1]
+        out.append((av2.HOLDER_A, h, av2.base_script(av2.HOLDER_A, h)))
+    return out
+
+
 def decode_phase1_proposal(payload: bytes, chain: str):
-    '''DecodeProposal with Proposal::IsValid; None when invalid.'''
-    if len(payload) < 4 or payload[:2] != AV_MAGIC or payload[2] != 1 or payload[3] != 1:
+    '''DecodeProposal with Proposal::IsValid; None when invalid. 'version' is the payload version (1 or 2);
+    a version 2 proposal counts only in a block with assets_v2, which the caller checks.'''
+    if len(payload) < 4 or payload[:2] != AV_MAGIC or payload[2] not in AV_VERSIONS or payload[3] != 1:
         return None
     if len(payload) <= AV_PROPOSAL_HEADER or len(payload) > AV_MAX_PAYLOAD or payload[4] & 0xc0:
         return None
     snap, end, quorum, threshold = struct.unpack('<IIHH', payload[5:17])
-    p = {'options': (payload[4] & 0x0f) + 1, 'approval': bool(payload[4] & 0x10),
+    p = {'version': payload[2], 'options': (payload[4] & 0x0f) + 1, 'approval': bool(payload[4] & 0x10),
          'signed': bool(payload[4] & 0x20), 'snapshot': snap, 'end': end, 'quorum': quorum,
          'threshold': threshold, 'doc_hash': payload[17:49]}
     try:
@@ -436,9 +451,10 @@ def decode_phase1_proposal(payload: bytes, chain: str):
 
 
 def decode_phase1_ballot(payload: bytes):
-    if len(payload) != AV_BALLOT_SIZE or payload[:2] != AV_MAGIC or payload[2] != 1 or payload[3] != 2:
+    '''(proposal txid internal, snapshot tag, choice, version); a ballot counts only for a proposal of its version.'''
+    if len(payload) != AV_BALLOT_SIZE or payload[:2] != AV_MAGIC or payload[2] not in AV_VERSIONS or payload[3] != 2:
         return None
-    return payload[4:36], payload[36:44], struct.unpack('<H', payload[44:46])[0]
+    return payload[4:36], payload[36:44], struct.unpack('<H', payload[44:46])[0], payload[2]
 
 
 def encode_phase1_proposal(p: dict, payload: bytes, height: int, official: bool) -> bytes:
@@ -495,7 +511,7 @@ def phase1_proposal_view(txid: bytes, height: int, block_hash: str, official: bo
     else:
         status = 'final'
     out = {'proposal': txid[::-1].hex(), 'height': height, 'block_hash': block_hash,
-           'official': official, 'asset_name': p['asset'], 'options': p['options'],
+           'official': official, 'version': p.get('version', 1), 'asset_name': p['asset'], 'options': p['options'],
            'method': 'approval' if p['approval'] else 'single',
            'ballots': 'signed' if p['signed'] else 'chain',
            'snapshot_height': p['snapshot'], 'end_height': p['end'], 'quorum': p['quorum'],

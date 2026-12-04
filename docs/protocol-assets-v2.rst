@@ -135,7 +135,13 @@ of one holder. ``weight`` is what a ballot of this holder would count now. ``cho
 Phase-1 asset votes
 -------------------
 
-The server indexes proposal and ballot outputs in blocks, by the node's rules.
+The server indexes proposal and ballot outputs in blocks, by the node's rules, for payload
+versions 1 and 2 (doc/asset-voting.md section 10). Version 2 counts token-controlled (P2AH)
+addresses as holders: a version 2 proposal is one only in a block with assets_v2; a ballot
+counts only for a proposal of its own version; a ballot transaction that spends an output of
+a token-controlled address made with assets_v2 is that address's ballot without a signature
+(the chain let it through only because the address's tokens moved with it); the owner token
+spent from a token-controlled address makes a version 2 proposal official.
 
   .. function:: blockchain.asset.voting.list_proposals(asset_name="", from_height=0, to_height=tip)
 
@@ -149,11 +155,12 @@ The node's ``getvoteproposal`` object:
 
 ::
 
-  {"proposal", "height", "block_hash", "official", "asset_name", "options", "method",
+  {"proposal", "height", "block_hash", "official", "version", "asset_name", "options", "method",
    "ballots", "snapshot_height", "end_height", "quorum", "threshold", "document_hash",
    "first_height", "final_height", "status", ["error"]}
 
-``status`` is one of invalid, pending, open, closed, final. Error: "No such proposal".
+``status`` is one of invalid, pending, open, closed, final. ``version`` is the payload
+version, 1 or 2. Error: "No such proposal".
 
   .. function:: blockchain.asset.voting.get_ballots(txid)
 
@@ -163,6 +170,7 @@ The ballot transactions of a proposal in chain order:
 
   [{"txid", "height", "choice", "snapshot_tag", "holders": ["address", ...], "status"}]
 
+``holders`` are key-hash, script-hash or (version 2) token-controlled addresses.
 ``status`` is empty for a countable ballot, else the first of "outside-window",
 "wrong-snapshot", "bad-choice", "not-signed". A countable ballot can still be replaced by
 the same holder's later ballot; the tally decides.
