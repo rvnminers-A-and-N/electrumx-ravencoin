@@ -122,3 +122,16 @@ def test_asset_status_recomputable_from_get_meta():
     assert run(s.asset_status('ACME')) == first
     s.db.lookup_asset_status_v2 = AsyncMock(return_value=b'b')
     assert run(s.asset_status('ACME')) != first
+
+
+def test_deployments_from_1_15():
+    s = session((1, 15), 'RVN')
+    s.session_mgr = MagicMock(bp=MagicMock(DEPLOYMENTS=('assets_v2', 'vote_tokens', 'vault_assets', 'tolls'),
+                                           activations={'assets_v2': 432, 'tolls': 576}))
+    assert run(s.deployments()) == {'assets_v2': 432, 'vote_tokens': None, 'vault_assets': None, 'tolls': 576}
+    h = object.__new__(ElectrumX)
+    h.env = MagicMock()
+    h.set_request_handlers((1, 15))
+    assert 'blockchain.deployments' in h.request_handlers
+    h.set_request_handlers((1, 14))
+    assert 'blockchain.deployments' not in h.request_handlers

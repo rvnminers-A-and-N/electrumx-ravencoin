@@ -180,6 +180,17 @@ the same holder's later ballot; the tally decides.
 The node's ``auditvote(txid, ballots)`` result, unchanged. The node needs
 ``-assetindex``. Node errors come back with code 2.
 
+Deployments
+-----------
+
+  .. function:: blockchain.deployments()
+
+``{"assets_v2": height or null, "vote_tokens": ..., "vault_assets": ..., "tolls": ...}``: the
+first height at which each deployment is active, as the server learnt it from its node (BIP9
+``since``), or null while it is not active. A client uses it for rules that depend on a
+deployment, such as the default payload version of a new vote proposal (2 once ``assets_v2``
+is active for the next block, else 1).
+
 Names
 -----
 

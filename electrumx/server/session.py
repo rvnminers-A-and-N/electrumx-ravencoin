@@ -2319,6 +2319,15 @@ class ElectrumX(SessionBase):
             raise RPCError(BAD_REQUEST, f'{txid} is not a transaction id')
         return b
 
+    async def deployments(self):
+        '''blockchain.deployments (1.15): the first active height of each deployment built on assets_v2, as
+        the server learnt it from its node, or null while it is not active. A wallet needs it for rules
+        that change with a deployment, e.g. the default payload version of a vote proposal (2 once
+        assets_v2 is active for the next block).'''
+        bp = self.session_mgr.bp
+        self.bump_cost(0.1)
+        return {name: bp.activations.get(name) for name in bp.DEPLOYMENTS}
+
     async def voting_list_proposals(self, asset_name: str = '', from_height: int = 0, to_height=None):
         '''blockchain.asset.voting.list_proposals (1.15): phase-1 proposals in chain order.'''
         from electrumx.server.db import STATE_AV1_LIST
@@ -2741,6 +2750,7 @@ class ElectrumX(SessionBase):
             handlers.update({
                 'blockchain.asset.vault.list_proposals': self.vault_list_proposals,
                 'blockchain.asset.vault.get_holder': self.vault_get_holder,
+                'blockchain.deployments': self.deployments,
                 'blockchain.asset.voting.list_proposals': self.voting_list_proposals,
                 'blockchain.asset.voting.get_proposal': self.voting_get_proposal,
                 'blockchain.asset.voting.get_ballots': self.voting_get_ballots,
