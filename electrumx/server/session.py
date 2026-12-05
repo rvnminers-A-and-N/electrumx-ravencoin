@@ -158,6 +158,8 @@ class SessionManager:
         self.estimatefee_cache = pylru.lrucache(1000)
         self.notified_height = None
         self.hsub_results = None
+        from electrumx.lib.chainlock import ChainLockTracker
+        self.chainlocks = ChainLockTracker(daemon, db, env.coin, self.logger)
         self._sslc = None
         # Event triggered when electrumx is listening for incoming requests.
         self.server_listening = Event()
@@ -631,6 +633,7 @@ class SessionManager:
                 await group.spawn(self._recalc_concurrency())
                 await group.spawn(self._log_sessions())
                 await group.spawn(self._manage_servers())
+                await group.spawn(self._poll_chainlocks())
 
                 async for task in group:
                     if not task.cancelled():
@@ -852,6 +855,26 @@ class SessionManager:
             raise result
         return result, cost
 
+    async def _refresh_chainlocks(self):
+        try:
+            changed = await self.chainlocks.refresh(self.db.state.height)
+        except Exception as e:
+            self.logger.warning(f'ChainLock refresh failed: {e!r}')
+            return
+        if changed:
+            res = self.chainlocks.result()
+            for session in list(self.sessions):
+                if getattr(session, 'subscribe_clsig', False):
+                    await session.send_notification('blockchain.clsig.subscribe', (res, ))
+
+    async def _poll_chainlocks(self):
+        '''A ChainLock reaches the node a few seconds after its block, so poll the node for it
+        (every CLSIG_POLL seconds, 0 turns it off) as long as the node serves ChainLocks.'''
+        interval = float(self.env.default('CLSIG_POLL', 2))
+        while interval > 0 and self.chainlocks.supported is not False:
+            await self._refresh_chainlocks()
+            await sleep(interval)
+
     async def _notify_sessions(self, height, touched, assets, q, h, b, f, v, qv):
         '''Notify sessions about height changes and touched addresses.'''
         height_changed = height != self.notified_height
@@ -1045,6 +1068,7 @@ class ElectrumX(SessionBase):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.subscribe_headers = False
+        self.subscribe_clsig = False
         self.connection.max_response_size = self.env.max_send
         self.hashX_subs = {}
         self.asset_subs = set()
@@ -1241,6 +1265,18 @@ class ElectrumX(SessionBase):
         self.subscribe_headers = True
         self.bump_cost(0.25)
         return await self.subscribe_headers_result()
+
+    async def clsig(self):
+        '''blockchain.clsig: the node's best ChainLock ("node", taken on the server's word, or null) and the
+        newest ChainLock carried in a coinbase of the server's chain ("coinbase", or null): its locked height and
+        block, and the carrier block and coinbase tx, whose merkle proof a wallet checks against its headers.'''
+        self.bump_cost(0.1)
+        return self.session_mgr.chainlocks.result()
+
+    async def clsig_subscribe(self):
+        '''blockchain.clsig.subscribe: as blockchain.clsig, and a notification whenever it changes.'''
+        self.subscribe_clsig = True
+        return await self.clsig()
 
     async def add_peer(self, features):
         '''Add a peer (but only if the peer resolves to the source).'''
@@ -2747,6 +2783,8 @@ class ElectrumX(SessionBase):
                 'blockchain.asset.voting.get_tally': self.voting_get_tally,
                 'blockchain.name.resolve': self.name_resolve,
                 'blockchain.name.get_record': self.name_get_record,
+                'blockchain.clsig': self.clsig,
+                'blockchain.clsig.subscribe': self.clsig_subscribe,
             })
 
         self.request_handlers = handlers

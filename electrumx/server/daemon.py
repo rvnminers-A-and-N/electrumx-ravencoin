@@ -238,6 +238,10 @@ class Daemon(object):
         """The node's binding proposal of a vault asset (vault_assets nodes only)."""
         return await self._send_single('getvaultvote', (name, ))
 
+    async def getbestchainlock(self):
+        """The node's best ChainLock (native masternodes); DaemonError on nodes without them."""
+        return await self._send_single('getbestchainlock')
+
     async def auditvote(self, txid, ballots):
         """Phase-1 asset voting: the node's count of a proposal (protocol 1.15)."""
         return await self._send_single('auditvote', (txid, ballots))

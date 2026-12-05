@@ -172,6 +172,32 @@ the same holder's later ballot; the tally decides.
 The node's ``auditvote(txid, ballots)`` result, unchanged. The node needs
 ``-assetindex``. Node errors come back with code 2.
 
+ChainLocks
+----------
+
+Native masternodes sign ChainLocks: a block that more than 60% of the period's signing set signed, two below
+their tip. Methods of protocol 1.15 and later; a server whose node has no ChainLocks answers with nulls.
+
+  .. function:: blockchain.clsig()
+
+``{"node": lock or null, "coinbase": lock or null}``.
+
+``node`` is the node's best ChainLock (``getbestchainlock``): ``height``, ``block_hash``, ``base_hash`` (the
+block that chose the signing set), ``signers``, ``set_size`` and ``enforced``. It is the newest lock, but a
+client can only take the server's word for it.
+
+``coinbase`` is the newest ChainLock a miner put into a coinbase of the server's chain (an OP_RETURN output
+holding ``clsg`` and the serialized CLSIG, checked by consensus): ``height``, ``block_hash``, ``base_hash``,
+``signers``, ``set_size``, and the carrier ``carrier_height``, ``carrier_hash`` and ``tx_hash`` (the coinbase).
+A client fetches the coinbase with ``blockchain.transaction.get`` and its proof with
+``blockchain.transaction.get_merkle(tx_hash, carrier_height)``, checks both against its own headers, decodes
+the output and compares ``block_hash`` with its header at ``height``: that lock is backed by work.
+
+  .. function:: blockchain.clsig.subscribe()
+
+As ``blockchain.clsig``, and a notification ``blockchain.clsig.subscribe`` with the new result whenever it
+changes. The server polls its node every ``CLSIG_POLL`` seconds (default 2, 0 turns it off).
+
 Names
 -----
 
