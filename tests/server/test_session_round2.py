@@ -122,3 +122,14 @@ def test_asset_status_recomputable_from_get_meta():
     assert run(s.asset_status('ACME')) == first
     s.db.lookup_asset_status_v2 = AsyncMock(return_value=b'b')
     assert run(s.asset_status('ACME')) != first
+
+
+def test_qualifier_association_notification_echoes_the_subscribed_name():
+    # A client subscribes with '#KYC'; the notification must carry '#KYC' (not '##KYC'),
+    # or the client drops it as unexpected and disconnects.
+    s = session((1, 11))
+    s.qualifier_validator_subs = {'#KYC'}
+    s.qualifier_associations_status = AsyncMock(return_value='cc')
+    run(s.notify(set(), False, set(), set(), set(), set(), set(), set(), {'#KYC', '#OTHER'}))
+    s.send_notification.assert_awaited_once_with(
+        'blockchain.asset.restricted_associations.subscribe', ('#KYC', 'cc'))

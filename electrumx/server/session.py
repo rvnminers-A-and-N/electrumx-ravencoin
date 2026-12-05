@@ -1199,7 +1199,8 @@ class ElectrumX(SessionBase):
             method = 'blockchain.asset.restricted_associations.subscribe'
             for asset in touched_qualifiers_that_are_in_verifiers:
                 status = await self.qualifier_associations_status(asset)
-                await self.send_notification(method, (f'#{asset}', status))
+                # The subscription key already starts with '#': send it back as the client sent it.
+                await self.send_notification(method, (asset, status))
             es = '' if len(touched_qualifiers_that_are_in_verifiers) == 1 else 's'
             self.logger.info(f'notified of {len(touched_qualifiers_that_are_in_verifiers):,d} qualifier{es} in verifier strings')
 
