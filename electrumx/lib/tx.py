@@ -42,17 +42,52 @@ MINUS_1 = 4294967295
 
 
 def has_extra_payload(version):
-    '''A special transaction (native masternodes): version 3 with its type in the high 16 bits carries
-    vExtraPayload (CompactSize length + bytes) right after nLockTime, as part of the txid.'''
+    '''A special transaction (native masternodes): version 3 with its type (1..4) in the high 16 bits. It
+    serializes as any transaction; its payload is in one zero-value output OP_RETURN <"MNPL" || payload>.'''
     return (version & 0xffff) == 3 and (version >> 16) != 0
 
 
-class Tx(namedtuple("Tx", "version inputs outputs locktime witness extra_payload", defaults=(None,))):
+MNPL_MAGIC = b'MNPL'
+MNPL_MAX_PAYLOAD = 10000
+
+
+def mnpl_payload(script):
+    '''The payload of an output script OP_RETURN <one push of "MNPL" || payload> (the push, direct or
+    OP_PUSHDATA1/2/4, ends the script), or None.'''
+    if len(script) < 2 or script[0] != 0x6a:
+        return None
+    op, at = script[1], 2
+    if 0 < op < 0x4c:
+        size = op
+    elif op in (0x4c, 0x4d, 0x4e):
+        width = {0x4c: 1, 0x4d: 2, 0x4e: 4}[op]
+        if len(script) < at + width:
+            return None
+        size = int.from_bytes(script[at:at + width], 'little')
+        at += width
+    else:
+        return None
+    data = bytes(script[at:])
+    if len(data) != size or not data.startswith(MNPL_MAGIC) or size - 4 > MNPL_MAX_PAYLOAD:
+        return None
+    return data[4:]
+
+
+class Tx(namedtuple("Tx", "version inputs outputs locktime witness")):
     '''Class representing a transaction.'''
 
     @property
     def special_type(self):
         return (self.version >> 16) if has_extra_payload(self.version) else 0
+
+    @property
+    def extra_payload(self):
+        '''The payload of a special transaction: its one zero-value MNPL output; None for an ordinary
+        transaction or one without exactly one such output (invalid after activation).'''
+        if not self.special_type:
+            return None
+        found = [(o.value, p) for o, p in ((o, mnpl_payload(o.pk_script)) for o in self.outputs) if p is not None]
+        return found[0][1] if len(found) == 1 and found[0][0] == 0 else None
 
     def serialize(self):
         return b''.join((
@@ -62,7 +97,6 @@ class Tx(namedtuple("Tx", "version inputs outputs locktime witness extra_payload
             pack_varint(len(self.outputs)),
             b''.join(tx_out.serialize() for tx_out in self.outputs),
             pack_le_uint32(self.locktime),
-            pack_varbytes(self.extra_payload) if self.extra_payload is not None else b'',
         ))
 
 
@@ -241,15 +275,8 @@ def read_tx(buf, cursor):
     start = cursor
 
     locktime, cursor = read_le_uint32(buf, cursor)
-    extra_payload = None
-    if has_extra_payload(version):
-        size, cursor = read_varint(buf, cursor)
-        extra_payload = bytes(buf[cursor:cursor + size])
-        if len(extra_payload) != size:
-            raise IndexError('truncated special transaction payload')
-        cursor += size
 
     original += bytes(buf[start:cursor])
 
-    return (Tx(version, inputs, outputs, locktime, witness, extra_payload), cursor,
+    return (Tx(version, inputs, outputs, locktime, witness), cursor,
             double_sha256(original) if check_flag else None)
