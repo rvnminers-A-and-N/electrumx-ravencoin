@@ -238,6 +238,10 @@ class Daemon(object):
         """The node's binding proposal of a vault asset (vault_assets nodes only)."""
         return await self._send_single('getvaultvote', (name, ))
 
+    async def feesplit(self, method, *params):
+        """fee_split read-only calls (getfeesplitinfo, getfeesplitamounts, getfundinfo, listfundproposals, getfundproposal)."""
+        return await self._send_single(method, params)
+
     async def getbestchainlock(self):
         """The node's best ChainLock (native masternodes); DaemonError on nodes without them."""
         return await self._send_single('getbestchainlock')

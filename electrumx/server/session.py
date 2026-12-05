@@ -1069,6 +1069,7 @@ class ElectrumX(SessionBase):
         super().__init__(*args, **kwargs)
         self.subscribe_headers = False
         self.subscribe_clsig = False
+        self.fund_status_sent = None
         self.connection.max_response_size = self.env.max_send
         self.hashX_subs = {}
         self.asset_subs = set()
@@ -1154,6 +1155,15 @@ class ElectrumX(SessionBase):
         if height_changed and self.subscribe_headers:
             args = (await self.subscribe_headers_result(), )
             await self.send_notification('blockchain.headers.subscribe', args)
+
+        if height_changed and self.fund_status_sent is not None:
+            try:
+                status = await self.fund_status()
+            except RPCError:
+                status = None
+            if status is not None and status != self.fund_status_sent:
+                self.fund_status_sent = status
+                await self.send_notification('blockchain.fund.subscribe', (status, ))
 
         touched_assets = assets.intersection(self.asset_subs)
         if touched_assets:
@@ -1265,6 +1275,73 @@ class ElectrumX(SessionBase):
         self.subscribe_headers = True
         self.bump_cost(0.25)
         return await self.subscribe_headers_result()
+
+    async def _feesplit_call(self, method, *params):
+        '''A fee_split read-only node call, cached per block; amounts as integer base units.'''
+        from electrumx.lib.feesplit import to_sats
+        from electrumx.server.daemon import DaemonError
+        mgr = self.session_mgr
+        height = self.db.state.height
+        cache = getattr(mgr, '_feesplit_cache', None)
+        if cache is None or cache[0] != height:
+            cache = mgr._feesplit_cache = (height, {})
+        key = (method, ) + params
+        if key not in cache[1]:
+            try:
+                res = await mgr.daemon.feesplit(method, *params)
+            except DaemonError as e:
+                err = e.args[0] if e.args and isinstance(e.args[0], dict) else {}
+                if err.get('code') == -32601:
+                    raise RPCError(BAD_REQUEST, 'the server\'s node has no fee split') from None
+                raise RPCError(BAD_REQUEST, f'{err.get("message", e)}') from None
+            if len(cache[1]) > 200:
+                cache[1].clear()
+            cache[1][key] = to_sats(res)
+        return cache[1][key]
+
+    async def feesplit_info(self):
+        '''blockchain.feesplit.info: getfeesplitinfo (pool, fund, totals, state_hash), amounts in base units.'''
+        self.bump_cost(0.5)
+        return await self._feesplit_call('getfeesplitinfo')
+
+    async def feesplit_amounts(self, amount):
+        '''blockchain.feesplit.amounts(amount): how a fee of amount base units is split (burn, pool, fund).'''
+        from electrumx.lib.feesplit import COIN, MAX_MONEY
+        if not isinstance(amount, int) or isinstance(amount, bool) or not 0 <= amount <= MAX_MONEY:
+            raise RPCError(BAD_REQUEST, 'amount must be base units')
+        self.bump_cost(0.2)
+        from decimal import Decimal
+        return await self._feesplit_call('getfeesplitamounts', float(Decimal(amount) / COIN))
+
+    async def fund_info(self):
+        '''blockchain.fund.info: getfundinfo (balance, cap, open proposals, deposit, windows, thresholds).'''
+        self.bump_cost(0.5)
+        return await self._feesplit_call('getfundinfo')
+
+    async def fund_proposals(self, status=None):
+        '''blockchain.fund.proposals(status): listfundproposals, newest first.'''
+        from electrumx.lib.feesplit import STATUSES
+        if status is not None and status not in STATUSES:
+            raise RPCError(BAD_REQUEST, f'unknown status {status!r}')
+        self.bump_cost(1.0)
+        return await self._feesplit_call('listfundproposals', *([status] if status else []))
+
+    async def fund_proposal(self, txid):
+        '''blockchain.fund.proposal(txid): getfundproposal.'''
+        self._txid_arg(txid)
+        self.bump_cost(0.5)
+        return await self._feesplit_call('getfundproposal', txid)
+
+    async def fund_status(self):
+        info = await self._feesplit_call('getfeesplitinfo')
+        return sha256(bytes.fromhex(info['state_hash'])).hex() if info.get('state_hash') else None
+
+    async def fund_subscribe(self):
+        '''blockchain.fund.subscribe: SHA256 of getfeesplitinfo.state_hash; notified per block when it changes.'''
+        self.bump_cost(0.5)
+        status = await self.fund_status()
+        self.fund_status_sent = status or ''
+        return status
 
     async def clsig(self):
         '''blockchain.clsig: the node's best ChainLock ("node", taken on the server's word, or null) and the
@@ -2785,6 +2862,12 @@ class ElectrumX(SessionBase):
                 'blockchain.name.get_record': self.name_get_record,
                 'blockchain.clsig': self.clsig,
                 'blockchain.clsig.subscribe': self.clsig_subscribe,
+                'blockchain.feesplit.info': self.feesplit_info,
+                'blockchain.feesplit.amounts': self.feesplit_amounts,
+                'blockchain.fund.info': self.fund_info,
+                'blockchain.fund.proposals': self.fund_proposals,
+                'blockchain.fund.proposal': self.fund_proposal,
+                'blockchain.fund.subscribe': self.fund_subscribe,
             })
 
         self.request_handlers = handlers

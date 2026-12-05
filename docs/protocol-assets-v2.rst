@@ -172,6 +172,40 @@ the same holder's later ballot; the tally decides.
 The node's ``auditvote(txid, ballots)`` result, unchanged. The node needs
 ``-assetindex``. Node errors come back with code 2.
 
+Fee split and the community fund
+--------------------------------
+
+fee_split (deployment bit 19) splits asset fees between burn, a future-miner pool and a community fund.
+Methods of protocol 1.15 and later. Results come from the node, cached per block. Amounts are integer base units
+and ``shares`` are basis points. A server whose node has no fee split answers with an error.
+
+  .. function:: blockchain.feesplit.info()
+
+The node's ``getfeesplitinfo``: ``active``, ``height``, ``shares``, ``pool``, ``fund``, ``totals``,
+``electorate`` and ``state_hash``.
+
+  .. function:: blockchain.feesplit.amounts(amount)
+
+How a fee of ``amount`` is split: ``{amount, burn, pool, fund}``.
+
+  .. function:: blockchain.fund.info()
+
+The node's ``getfundinfo``: balance, cap, spent, available, open and max_open proposals, deposit, windows,
+quorum, threshold and veto in basis points.
+
+  .. function:: blockchain.fund.proposals(status=null)
+
+The node's ``listfundproposals``, newest first. ``status`` is one of voting, rejected, objection, vetoed,
+payable, executed, expired or open.
+
+  .. function:: blockchain.fund.proposal(txid)
+
+The node's ``getfundproposal``.
+
+  .. function:: blockchain.fund.subscribe()
+
+SHA256 of ``state_hash`` (hex). A notification ``blockchain.fund.subscribe`` follows a block that changes it.
+
 ChainLocks
 ----------
 
