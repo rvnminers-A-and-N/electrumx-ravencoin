@@ -41,8 +41,18 @@ ZERO = bytes(32)
 MINUS_1 = 4294967295
 
 
-class Tx(namedtuple("Tx", "version inputs outputs locktime witness")):
+def has_extra_payload(version):
+    '''A special transaction (native masternodes): version 3 with its type in the high 16 bits carries
+    vExtraPayload (CompactSize length + bytes) right after nLockTime, as part of the txid.'''
+    return (version & 0xffff) == 3 and (version >> 16) != 0
+
+
+class Tx(namedtuple("Tx", "version inputs outputs locktime witness extra_payload", defaults=(None,))):
     '''Class representing a transaction.'''
+
+    @property
+    def special_type(self):
+        return (self.version >> 16) if has_extra_payload(self.version) else 0
 
     def serialize(self):
         return b''.join((
@@ -51,7 +61,8 @@ class Tx(namedtuple("Tx", "version inputs outputs locktime witness")):
             b''.join(tx_in.serialize() for tx_in in self.inputs),
             pack_varint(len(self.outputs)),
             b''.join(tx_out.serialize() for tx_out in self.outputs),
-            pack_le_uint32(self.locktime)
+            pack_le_uint32(self.locktime),
+            pack_varbytes(self.extra_payload) if self.extra_payload is not None else b'',
         ))
 
 
@@ -230,7 +241,15 @@ def read_tx(buf, cursor):
     start = cursor
 
     locktime, cursor = read_le_uint32(buf, cursor)
+    extra_payload = None
+    if has_extra_payload(version):
+        size, cursor = read_varint(buf, cursor)
+        extra_payload = bytes(buf[cursor:cursor + size])
+        if len(extra_payload) != size:
+            raise IndexError('truncated special transaction payload')
+        cursor += size
 
     original += bytes(buf[start:cursor])
 
-    return Tx(version, inputs, outputs, locktime, witness), cursor, double_sha256(original) if check_flag else None
+    return (Tx(version, inputs, outputs, locktime, witness, extra_payload), cursor,
+            double_sha256(original) if check_flag else None)
